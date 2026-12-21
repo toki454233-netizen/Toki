@@ -6,8 +6,9 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder --win",
-    "prebuild": "node -e \"require('fs').writeFileSync('mcp/mcp-tools.json', JSON.stringify({tools: require('./src/services/mcpTools').TOOLS}))\""
+    "build": "electron-builder --win --publish never",
+    "prebuild": "node -e \"require('fs').writeFileSync('mcp/mcp-tools.json', JSON.stringify({tools: require('./src/services/mcpTools').TOOLS}))\"",
+    "build:mac": "electron-builder --mac --publish never"
   },
   "dependencies": {
     "playwright-core": "^1.66.0"
@@ -60,7 +61,16 @@
           ]
         }
       ],
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "vendor/realesrgan",
+          "to": "realesrgan",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
@@ -76,20 +86,32 @@
     },
     "extraResources": [
       {
-        "from": "vendor/realesrgan",
-        "to": "realesrgan",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
         "from": "mcp",
         "to": "mcp",
         "filter": [
           "**/*"
         ]
       }
-    ]
+    ],
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "category": "public.app-category.graphics-design",
+      "identity": "-",
+      "artifactName": "Toki-${version}-mac-${arch}.${ext}"
+    },
+    "dmg": {
+      "title": "Toki ${version}"
+    },
+    "publish": null
   },
   "author": "Toki"
 }

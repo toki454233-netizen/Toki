@@ -314,7 +314,7 @@ function renderGroups() {
     const selectedRowsCount = g.items.filter((it) => it.selected !== false).length;
     const refChipsHtml = (g.refImagePaths || []).map((p, idx) => {
       const nm = escapeHtml(p.split(/[/\\]/).pop() || '底图');
-      return `<div class="selected-ref-pill" style="max-width:140px;"><img src="file:///${escapeHtml(p.replace(/\\/g, '/'))}" alt="${nm}" /><span>${nm}</span><button class="ref-chip-remove" data-ref-idx="${idx}" title="移除底图">✕</button></div>`;
+      return `<div class="selected-ref-pill" style="max-width:140px;"><img src="${escapeHtml(toFileUrl(p))}" alt="${nm}" /><span>${nm}</span><button class="ref-chip-remove" data-ref-idx="${idx}" title="移除底图">✕</button></div>`;
     }).join('');
 
     const statsParts = [`共 ${g.items.length} 条`];
@@ -508,7 +508,7 @@ function renderGroups() {
           const labelMap = { pending: '待生成', running: '生成中', done: '已完成', failed: '失败' };
           const stText = labelMap[item.status || 'pending'] || item.status;
           const thumbHtml = item.filePath
-            ? `<img src="file:///${escapeHtml(item.filePath.replace(/\\/g, '/'))}?t=${Date.now()}" style="width:28px;height:38px;object-fit:cover;border-radius:4px;cursor:pointer;vertical-align:middle;margin-right:4px;" title="点击打开成图" />`
+            ? `<img src="${escapeHtml(toFileUrl(item.filePath))}?t=${Date.now()}" style="width:28px;height:38px;object-fit:cover;border-radius:4px;cursor:pointer;vertical-align:middle;margin-right:4px;" title="点击打开成图" />`
             : '';
           const isChecked = item.selected !== false;
           tr.innerHTML = `
@@ -572,7 +572,7 @@ function renderGroups() {
     const displayName = boundPath ? boundPath.split(/[/\\]/).pop() : '';
     const safeName = escapeHtml(displayName);
     const thumbHtml = boundPath
-      ? `<img src="file:///${escapeHtml(boundPath.replace(/\\/g, '/'))}" alt="${safeName}" /><span>${safeName}</span><button class="ref-chip-remove" title="移除底图">✕</button>`
+      ? `<img src="${escapeHtml(toFileUrl(boundPath))}" alt="${safeName}" /><span>${safeName}</span><button class="ref-chip-remove" title="移除底图">✕</button>`
       : `<span class="ref-drop-label">+ 点击或拖入底图</span>`;
 
     const card = document.createElement('div');
@@ -1685,7 +1685,7 @@ function renderLvInitRefs() {
     const chip = document.createElement('div');
     chip.className = 'selected-ref-pill';
     chip.style.maxWidth = '190px';
-    chip.innerHTML = `<img src="file:///${escapeHtml(filePath.replace(/\\/g, '/'))}" alt="${escapeHtml(fileName)}" /><span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
+    chip.innerHTML = `<img src="${escapeHtml(toFileUrl(filePath))}" alt="${escapeHtml(fileName)}" /><span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
     chip.querySelector('.ref-chip-remove').addEventListener('click', (e) => {
       e.stopPropagation();
       batch.initRefPaths.splice(idx, 1);
@@ -1723,7 +1723,7 @@ function renderLvShots() {
     };
     const statusLabel = labelMap[shot.status || 'pending'] || shot.status;
     const thumbHtml = shot.filePath
-      ? `<img src="file:///${escapeHtml(shot.filePath.replace(/\\/g, '/'))}?t=${Date.now()}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" title="点击打开成图" />`
+      ? `<img src="${escapeHtml(toFileUrl(shot.filePath))}?t=${Date.now()}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" title="点击打开成图" />`
       : '';
     row.innerHTML = `
       <input type="radio" name="lv-hero-radio" ${checked} title="设为 GPT 首图镜头" />
@@ -1780,7 +1780,7 @@ function renderLvHeroGallery() {
         <button data-act="zoom" title="查看大图">⤢</button>
         <button data-act="remove" title="移除备选">✕</button>
       </div>
-      <img src="file:///${escapeHtml(item.filePath.replace(/\\/g, '/'))}?t=${Date.now()}" alt="${escapeHtml(item.seq)}" />
+      <img src="${escapeHtml(toFileUrl(item.filePath))}?t=${Date.now()}" alt="${escapeHtml(item.seq)}" />
       <div title="${escapeHtml(item.seq)}">${escapeHtml(item.seq)}</div>
     `;
     el.querySelector('.lv-hero-check').addEventListener('change', (e) => {
@@ -2044,7 +2044,7 @@ function renderGptPreview() {
     const labelMap = { pending: '待生成', running: '生成中', done: '已完成', failed: '失败' };
     const statusLabel = labelMap[t.status || 'pending'] || t.status;
     const thumbHtml = t.filePath
-      ? `<img src="file:///${escapeHtml(t.filePath.replace(/\\/g, '/'))}?t=${Date.now()}" title="点击打开大图" style="width:32px;height:32px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" />`
+      ? `<img src="${escapeHtml(toFileUrl(t.filePath))}?t=${Date.now()}" title="点击打开大图" style="width:32px;height:32px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" />`
       : '';
 
     row.innerHTML = `
@@ -2166,7 +2166,7 @@ function renderGptRefs() {
     const chip = document.createElement('div');
     chip.className = 'selected-ref-pill';
     chip.style.maxWidth = '190px';
-    chip.innerHTML = `<img src="file:///${escapeHtml(filePath.replace(/\\/g, '/'))}" alt="${escapeHtml(fileName)}" /><span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
+    chip.innerHTML = `<img src="${escapeHtml(toFileUrl(filePath))}" alt="${escapeHtml(fileName)}" /><span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
     chip.querySelector('.ref-chip-remove').addEventListener('click', (e) => {
       e.stopPropagation();
       state.gptRefPaths.splice(idx, 1);
@@ -3170,7 +3170,7 @@ function renderRenamePreview() {
     const row = document.createElement('div');
     row.className = 'task-row';
     row.innerHTML = `
-      <img src="file:///${escapeHtml(item.oldPath.replace(/\\/g, '/'))}?t=${Date.now()}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;" />
+      <img src="${escapeHtml(toFileUrl(item.oldPath))}?t=${Date.now()}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;" />
       <span class="task-prompt" title="${escapeHtml(item.oldName)}">${escapeHtml(item.oldName)}</span>
       <span style="color:var(--muted);flex-shrink:0;">→</span>
       <span class="task-seq" style="width:240px;color:var(--success);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(item.newName)}">${escapeHtml(item.newName)}</span>
@@ -3357,7 +3357,7 @@ async function updateColorPreview() {
     return;
   }
   try {
-    const img = await loadHtmlImage(`file:///${file.path.replace(/\\/g, '/')}?t=${Date.now()}`);
+    const img = await loadHtmlImage(`${toFileUrl(file.path)}?t=${Date.now()}`);
     renderImageToCanvas(img, canvas, params, 720, colorShowOriginal);
   } catch {}
 }
@@ -3533,7 +3533,7 @@ async function applyColorToAllFiles() {
       const progressText = `调色中 (${i + 1}/${colorFiles.length})`;
       topBtn.textContent = progressText;
       if (inlineBtn) inlineBtn.textContent = progressText;
-      const img = await loadHtmlImage(`file:///${f.path.replace(/\\/g, '/')}?t=${Date.now()}`);
+      const img = await loadHtmlImage(`${toFileUrl(f.path)}?t=${Date.now()}`);
       renderImageToCanvas(img, offscreen, params, 0, false);
 
       const isJpg = /\.(jpe?g)$/i.test(f.name);
@@ -3787,7 +3787,10 @@ async function refreshMcpCard() {
   if (state.config && state.config.mcpClient && clientSel.value !== state.config.mcpClient) clientSel.value = state.config.mcpClient;
   const info = await window.flowAPI.getMcpInfo();
   // 用 Windows 自带的 PowerShell 传话，不需要额外装 Node.js
-  const server = { command: 'powershell', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', info.psScript] };
+  // Windows 用自带的 PowerShell；Mac 用 Node.js 运行传话脚本（需要先装 Node.js）
+  const server = info.platform === 'win32'
+    ? { command: 'powershell', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', info.psScript] }
+    : { command: 'node', args: [info.nodeScript] };
   const client = document.getElementById('mcp-client').value;
   const tips = {
     claude: 'Claude 桌面版：设置 → 开发者 → 编辑配置，把下面内容合并进 claude_desktop_config.json，然后重启 Claude。Claude Code：放进项目的 .mcp.json，或用 claude mcp add 命令添加。',
@@ -3826,11 +3829,17 @@ function syncUpscaleControls() {
   document.getElementById('gpt-upscale-keep').checked = c.gptUpscaleKeepOriginal !== false;
   document.getElementById('gpt-upscale-keep').disabled = mode === 'off';
 }
+// 本地路径转 file:// 地址（Windows 的 C:\ 和 Mac 的 / 开头都适用）
+function toFileUrl(p) {
+  const s = String(p || '').replace(/\\/g, '/');
+  return 'file://' + (s.startsWith('/') ? '' : '/') + s.split('/').map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg))).join('/');
+}
+
 async function refreshUpscaleHint() {
   const hint = document.getElementById('gpt-upscale-hint');
   try {
     const st = await window.flowAPI.getUpscaleStatus();
-    if (!st.available) hint.textContent = '（没找到放大程序，放大不可用）';
+    if (!st.available) hint.textContent = navigator.userAgent.includes('Mac') ? '（Mac 版暂不支持 AI 放大）' : '（没找到放大程序，放大不可用）';
     else if (st.disabledReason === 'NO_GPU') hint.textContent = '（显卡不支持，已自动跳过放大）';
     else hint.textContent = st.pending > 0 ? `正在放大，还剩 ${st.pending} 张` : '';
   } catch {

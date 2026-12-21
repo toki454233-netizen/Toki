@@ -314,6 +314,7 @@ ipcMain.handle('mcp:info', () => ({
   enabled: Boolean(controlServer),
   psScript: path.join(MCP_DIR, 'toki-mcp.ps1'),
   nodeScript: path.join(MCP_DIR, 'toki-mcp.js'),
+  platform: process.platform,
   isPackaged: app.isPackaged
 }));
 
@@ -490,7 +491,7 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('did-start-loading', () => { rendererReady = false; });
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    const allowedPrefix = `file:///${path.join(__dirname, 'renderer').replace(/\\/g, '/')}`.toLowerCase();
+    const allowedPrefix = decodeURI(require('url').pathToFileURL(path.join(__dirname, 'renderer')).href).toLowerCase();
     let decoded = '';
     try {
       decoded = decodeURI(targetUrl).toLowerCase();
@@ -711,7 +712,8 @@ ipcMain.handle('ref:scan', (_, dirPath) => {
 // 图片写入和改名的目录兜底检查：系统目录、程序安装目录、软件数据目录一律不许动
 function isForbiddenWritePath(p) {
   const target = path.resolve(String(p || '')).toLowerCase() + path.sep;
-  const roots = [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData, DATA_DIR, app.isPackaged ? APP_ROOT : '']
+  const macRoots = process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'] : [];
+  const roots = [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData, ...macRoots, DATA_DIR, app.isPackaged ? APP_ROOT : '']
     .filter(Boolean)
     .map((r) => path.resolve(r).toLowerCase() + path.sep);
   return roots.some((r) => target.startsWith(r));

@@ -338,7 +338,7 @@ class FlowAutomationManager {
     try {
       const safeId = String(accountId || '').trim();
       const dir = path.resolve(String(userDataDir || ''));
-      if (/^[a-zA-Z0-9_-]+$/.test(safeId) && userDataDir) {
+      if (process.platform === 'win32' && /^[a-zA-Z0-9_-]+$/.test(safeId) && userDataDir) {
         const { execFileSync } = require('child_process');
         // 只结束「用户数据目录正好是这个账号目录」的残留 chrome.exe：
         // 精确匹配完整路径且路径后必须是引号/空格/结尾，acc_1 不会误伤 acc_12，也绝不影响用户自己的日常 Chrome。

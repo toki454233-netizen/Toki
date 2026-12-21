@@ -123,7 +123,7 @@ async function loadRawRows({ spreadsheetId, sheetName }) {
   throw new Error('无法在线读取表格且本地无缓存，请确认表格已开启“知道链接的任何人可查看”');
 }
 
-async function fetchSheetTasks({ spreadsheetId, sheetName, assignee = 'toki21', groupSize = 20 }) {
+async function fetchSheetTasks({ spreadsheetId, sheetName, assignee = '', groupSize = 20 }) {
   if (!/^[a-zA-Z0-9_-]+$/.test(String(spreadsheetId || ''))) {
     throw new Error('无效的 Google 表格 ID');
   }

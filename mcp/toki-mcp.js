@@ -19,7 +19,8 @@ function dataDirs() {
   if (process.env.TOKI_DATA_DIR) list.push(process.env.TOKI_DATA_DIR);
   list.push(path.join(__dirname, '..', 'data')); // 开发版：项目里的 data
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-  list.push(path.join(appData, 'Toki', 'data')); // 安装版
+  list.push(path.join(appData, 'Toki', 'data')); // Windows 安装版
+  list.push(path.join(os.homedir(), 'Library', 'Application Support', 'Toki', 'data')); // Mac 安装版
   return list;
 }
 

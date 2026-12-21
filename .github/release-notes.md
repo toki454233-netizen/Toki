@@ -28,4 +28,4 @@
 
 ## 校验
 
-`SHA256SUMS.txt` 里是每个安装包的 SHA-256，可以用来确认文件没有被篡改。
+`SHA256SUMS-windows.txt` 和 `SHA256SUMS-mac.txt` 里是每个安装包的 SHA-256，可以用来确认文件没有被篡改。

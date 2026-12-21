@@ -1,4 +1,8 @@
-# 推送 v 开头的标签（例如 v1.0.0）时，自动打包 Windows 和 Mac 安装包并发布到 Releases
+# 推送 v 开头的标签（例如 v1.0.0）时：
+#   1. 打包 Windows 版，发布到 Releases
+#   2. 打包 Mac 版（Apple 芯片 + Intel），追加到同一个 Release
+# Mac 机器排队太久被 GitHub 取消时，不影响 Windows 版发布；
+# 之后可以在 Actions 页面点「Run workflow」，选择对应的标签（如 v1.0.0），只补打 Mac 版。
 name: 打包发布
 
 on:
@@ -10,18 +14,9 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            script: build
-            files: dist/Toki-Setup-*.exe
-          - os: macos-latest
-            script: build:mac
-            files: dist/Toki-*-mac-*.dmg
-    runs-on: ${{ matrix.os }}
+  windows:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,18 +25,15 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
-      - run: npm run ${{ matrix.script }}
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - run: npm run build
       - uses: actions/upload-artifact@v4
         with:
-          name: toki-${{ matrix.os }}
-          path: ${{ matrix.files }}
+          name: toki-windows
+          path: dist/Toki-Setup-*.exe
           if-no-files-found: error
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -49,11 +41,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: toki-windows
           path: out
-          merge-multiple: true
       - name: 计算校验码
-        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: cd out && sha256sum * > SHA256SUMS-windows.txt && cat SHA256SUMS-windows.txt
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" out/* --title "Toki $GITHUB_REF_NAME" --notes-file .github/release-notes.md
+
+  mac:
+    needs: release
+    # 推送标签时排在 Windows 发布之后；手动补打时直接运行（需要在标签上运行）
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run build:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: 追加到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          shasum -a 256 Toki-*-mac-*.dmg > SHA256SUMS-mac.txt
+          cat SHA256SUMS-mac.txt
+          gh release upload "$GITHUB_REF_NAME" Toki-*-mac-*.dmg SHA256SUMS-mac.txt --clobber

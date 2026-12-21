@@ -1,0 +1,1337 @@
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, safeStorage } = require('electron');
+const fs = require('fs');
+const path = require('path');
+const APP_ROOT = path.resolve(__dirname, '..');
+// 安装版：程序目录只读，数据放到 %APPDATA%\Toki\data；开发时仍用项目里的 data
+const DATA_DIR = app.isPackaged
+  ? path.join(app.getPath('userData'), 'data')
+  : process.env.TOKI_DEV_DATA_DIR ? path.resolve(process.env.TOKI_DEV_DATA_DIR) : path.join(APP_ROOT, 'data'); // 开发测试可指定临时数据目录
+process.env.TOKI_DATA_DIR = DATA_DIR;
+const MCP_DIR = app.isPackaged ? path.join(process.resourcesPath, 'mcp') : path.join(APP_ROOT, 'mcp');
+const { fetchSheetTasks } = require('./services/sheetsService');
+const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
+const GPT_PROFILES_DIR = path.join(DATA_DIR, 'gpt_profiles');
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+
+const DEFAULT_CONFIG = {
+  spreadsheetId: '',
+  sheetName: '',
+  assignee: '',
+  groupSize: 20,
+  batchSubmitSize: 5,
+  flowUnusualCooldownHours: 1,
+  flowConcurrency: 2,
+  gptConcurrency: 4,
+  gptUpscaleMode: 'fast', // GPT 出图后 AI 放大：off / fast / fine
+  gptUpscaleKeepOriginal: true,
+  mcpEnabled: false, // 允许 AI 软件（MCP）控制 Toki，默认关闭
+  flowModel: 'Nano Banana 2.1',
+  flowOutputCount: 1,
+  pipelineFlowOutputCount: 3,
+  groupByDate: true,
+  showBrowser: false,
+  flowUrl: 'https://labs.google/fx/tools/flow',
+  refImagesDir: '',
+  cacheDir: '',
+  outputDir: app.isPackaged ? path.join(app.getPath('pictures'), 'Toki 输出图片') : path.join(APP_ROOT, '输出图片'),
+  accounts: [],
+  gptAccounts: [],
+  savedGptTasks: [],
+  builtinGroups: [],
+  groupRefMap: {},
+  theme: {
+    mode: 'dark',
+    bg: '#0d1829',
+    sidebarBg: '#0f1c30',
+    panel: '#15253e',
+    panel2: '#1c3050',
+    primary: '#3b82f6',
+    accent2: '#06b6d4',
+    text: '#e6effa',
+    muted: '#8da3c2',
+    border: '#243a5e',
+    inputBg: '#0e1a2d',
+    particleType: 'snow',
+    particleCount: 28,
+    iconFile: 'cat-paw-minimal.png',
+    catStyle: 'grey-tabby'
+  }
+};
+
+function ensureDataDirs() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(PROFILES_DIR, { recursive: true });
+  fs.mkdirSync(GPT_PROFILES_DIR, { recursive: true });
+}
+
+function encryptSecret(plain) {
+  if (!plain || typeof plain !== 'string') return plain || '';
+  if (plain.startsWith('enc:')) return plain;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return 'enc:' + safeStorage.encryptString(plain).toString('base64');
+    }
+  } catch {}
+  return plain;
+}
+
+function decryptSecret(val) {
+  if (!val || typeof val !== 'string') return val || '';
+  if (!val.startsWith('enc:')) return val;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return safeStorage.decryptString(Buffer.from(val.slice(4), 'base64'));
+    }
+  } catch {}
+  return '';
+}
+
+function transformAccountCookies(list, fn) {
+  if (!Array.isArray(list)) return [];
+  return list.map((acc) => (acc && acc.cookiesJson ? { ...acc, cookiesJson: fn(acc.cookiesJson) } : acc));
+}
+
+function loadConfig() {
+  ensureDataDirs();
+  if (!fs.existsSync(CONFIG_PATH)) {
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf-8');
+    return { ...DEFAULT_CONFIG };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+    const cfg = { ...DEFAULT_CONFIG, ...raw };
+    const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || [])].some(
+      (a) => a && a.cookiesJson && !String(a.cookiesJson).startsWith('enc:')
+    );
+    cfg.accounts = transformAccountCookies(cfg.accounts, decryptSecret);
+    cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptSecret);
+    if (hadPlaintext && safeStorage.isEncryptionAvailable()) {
+      saveConfig(cfg);
+    }
+    return cfg;
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
+}
+
+function saveConfig(config) {
+  ensureDataDirs();
+  const toDisk = {
+    ...config,
+    accounts: transformAccountCookies(config.accounts, encryptSecret),
+    gptAccounts: transformAccountCookies(config.gptAccounts, encryptSecret)
+  };
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(toDisk, null, 2), 'utf-8');
+}
+
+function scanRefImages(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return [];
+  const exts = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  return entries
+    .filter((e) => e.isFile() && exts.has(path.extname(e.name).toLowerCase()))
+    .map((e) => ({
+      name: e.name,
+      path: path.join(dirPath, e.name)
+    }));
+}
+
+let mainWindow = null;
+let flowManager = null;
+let gptManager = null;
+
+function getActiveProfileDirs(cfgOverride) {
+  const cfg = cfgOverride || loadConfig();
+  const base = (cfg.cacheDir && cfg.cacheDir.trim()) || DATA_DIR;
+  const flowDir = path.join(base, 'profiles');
+  const gptDir = path.join(base, 'gpt_profiles');
+  fs.mkdirSync(flowDir, { recursive: true });
+  fs.mkdirSync(gptDir, { recursive: true });
+  return { base, flowDir, gptDir };
+}
+
+function getFlowManager() {
+  const { flowDir } = getActiveProfileDirs();
+  if (!flowManager) {
+    const { FlowAutomationManager } = require('./services/flowRunner');
+    flowManager = new FlowAutomationManager({
+      profilesDir: flowDir,
+      onLog: (entry) => sendToUI('flow:log', entry),
+      onStateChange: (ev) => sendToUI('flow:state', ev)
+    });
+  } else {
+    flowManager.profilesDir = flowDir;
+  }
+  return flowManager;
+}
+
+// ---------------- AI 软件控制（MCP） ----------------
+// Toki 在 127.0.0.1 上开一个随机端口，只接受带口令的请求；口令每次启动随机生成，写在数据目录的 mcp.json 里。
+// MCP 程序（mcp/toki-mcp.js）读这个文件，把 AI 软件的指令转过来。出图类指令交给界面执行，所以界面上能看到全部任务。
+const http = require('http');
+const crypto = require('crypto');
+let controlServer = null;
+let controlToken = '';
+const mcpPending = new Map();
+const MCP_INFO_FILE = path.join(DATA_DIR, 'mcp.json');
+const MCP_MAX_PROMPTS = 500;
+
+function startControlServer() {
+  if (controlServer) return;
+  controlToken = crypto.randomBytes(32).toString('hex');
+  const server = http.createServer((req, res) => handleControlRequest(req, res).catch((e) => sendJson(res, 500, { ok: false, error: e.message })));
+  server.on('error', (e) => sendToUI('flow:log', { time: new Date().toTimeString().slice(0, 8), level: 'error', message: `AI 控制接口启动失败：${e.message}` }));
+  server.listen(0, '127.0.0.1', () => {
+    const port = server.address().port;
+    ensureDataDirs();
+    fs.writeFileSync(MCP_INFO_FILE, JSON.stringify({ port, token: controlToken, pid: process.pid, startedAt: new Date().toISOString() }), { encoding: 'utf8', mode: 0o600 });
+    try { fs.writeFileSync(path.join(DATA_DIR, 'mcp-tools.json'), JSON.stringify({ tools: require('./services/mcpTools').TOOLS }), 'utf8'); } catch {}
+  });
+  controlServer = server;
+}
+
+function stopControlServer() {
+  if (controlServer) {
+    try { controlServer.close(); } catch {}
+    controlServer = null;
+  }
+  controlToken = '';
+  try { fs.rmSync(MCP_INFO_FILE, { force: true }); } catch {}
+  for (const p of mcpPending.values()) p.reject(new Error('Toki 已关闭 AI 控制'));
+  mcpPending.clear();
+}
+
+function sendJson(res, status, obj) {
+  if (res.headersSent) return;
+  const body = JSON.stringify(obj);
+  // 每次都断开连接：被拒绝的请求可能还没读完，不能让同一个连接继续复用
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
+  res.end(body);
+}
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a || ''));
+  const y = Buffer.from(String(b || ''));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+async function handleControlRequest(req, res) {
+  const port = controlServer && controlServer.address() && controlServer.address().port;
+  // 浏览器发来的请求一律拒绝（防止网页偷偷调用本机接口）；Host 必须是本机这个端口（防 DNS 重绑定）
+  if (req.headers.origin || req.headers.referer) return sendJson(res, 403, { ok: false, error: 'forbidden' });
+  if (req.headers.host !== `127.0.0.1:${port}`) return sendJson(res, 403, { ok: false, error: 'bad host' });
+  if (req.method !== 'POST' || req.url !== '/mcp') return sendJson(res, 404, { ok: false, error: 'not found' });
+  const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!controlToken || !safeEqual(auth, controlToken)) return sendJson(res, 401, { ok: false, error: '口令不对' });
+  if (!/^application\/json/i.test(req.headers['content-type'] || '')) return sendJson(res, 415, { ok: false, error: 'json only' });
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > 2 * 1024 * 1024) return sendJson(res, 413, { ok: false, error: '请求太大' });
+    chunks.push(c);
+  }
+  let msg;
+  try { msg = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+  const reply = await handleMcpMessage(msg);
+  if (!reply) {
+    res.writeHead(204, { Connection: 'close' });
+    return res.end();
+  }
+  sendJson(res, 200, reply);
+}
+
+// MCP（JSON-RPC 2.0）消息处理
+async function handleMcpMessage(msg) {
+  const { SERVER_INFO, SUPPORTED_PROTOCOLS, INSTRUCTIONS, TOOLS, TOOL_TO_CMD } = require('./services/mcpTools');
+  if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+    return { jsonrpc: '2.0', id: (msg && msg.id) ?? null, error: { code: -32600, message: 'Invalid Request' } };
+  }
+  const { id, method, params } = msg;
+  const isNotification = id === undefined || id === null;
+  const ok = (result) => ({ jsonrpc: '2.0', id, result });
+  switch (method) {
+    case 'initialize': {
+      const asked = params && params.protocolVersion;
+      return ok({ protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0], capabilities: { tools: { listChanged: false } }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+    }
+    case 'ping':
+      return isNotification ? null : ok({});
+    case 'tools/list':
+      return ok({ tools: TOOLS });
+    case 'tools/call': {
+      const cmd = TOOL_TO_CMD[params && params.name];
+      if (!cmd) return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params && params.name}` } };
+      try {
+        const result = await runControlCommand(cmd, (params && params.arguments && typeof params.arguments === 'object') ? params.arguments : {});
+        return ok({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], structuredContent: result && typeof result === 'object' && !Array.isArray(result) ? result : { result } });
+      } catch (e) {
+        return ok({ isError: true, content: [{ type: 'text', text: `Toki 执行失败：${e.message}` }] });
+      }
+    }
+    default:
+      if (isNotification) return null;
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+  }
+}
+
+// 界面加载完、注册好监听后会发 mcp:ready；在那之前收到的指令先等一会儿
+let rendererReady = false;
+let rendererReadyWaiters = [];
+ipcMain.on('mcp:ready', () => {
+  rendererReady = true;
+  rendererReadyWaiters.forEach((fn) => fn());
+  rendererReadyWaiters = [];
+});
+function waitRendererReady(ms) {
+  if (rendererReady) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Toki 界面还没加载好，请稍后再试')), ms);
+    rendererReadyWaiters.push(() => { clearTimeout(timer); resolve(); });
+  });
+}
+
+async function askRenderer(cmd, args, timeoutMs = 30000) {
+  if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Toki 窗口没有打开');
+  await waitRendererReady(20000);
+  const reqId = crypto.randomBytes(8).toString('hex');
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { mcpPending.delete(reqId); reject(new Error('Toki 界面没有响应')); }, timeoutMs);
+    mcpPending.set(reqId, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+    sendToUI('mcp:command', { reqId, cmd, args });
+  });
+}
+
+ipcMain.handle('mcp:reply', (_, { reqId, ok, result, error }) => {
+  const p = mcpPending.get(reqId);
+  if (!p) return;
+  mcpPending.delete(reqId);
+  if (ok) p.resolve(result);
+  else p.reject(new Error(error || '执行失败'));
+});
+
+ipcMain.handle('mcp:info', () => ({
+  enabled: Boolean(controlServer),
+  psScript: path.join(MCP_DIR, 'toki-mcp.ps1'),
+  nodeScript: path.join(MCP_DIR, 'toki-mcp.js'),
+  isPackaged: app.isPackaged
+}));
+
+// 检查 AI 传来的提示词和底图
+function cleanPrompts(list) {
+  if (!Array.isArray(list)) throw new Error('prompts 必须是列表');
+  if (list.length === 0) throw new Error('prompts 是空的');
+  if (list.length > MCP_MAX_PROMPTS) throw new Error(`一次最多 ${MCP_MAX_PROMPTS} 条`);
+  return list.map((x, i) => {
+    const prompt = String(typeof x === 'string' ? x : (x && x.prompt) || '').trim();
+    if (!prompt) throw new Error(`第 ${i + 1} 条提示词是空的`);
+    if (prompt.length > 20000) throw new Error(`第 ${i + 1} 条提示词太长（超过 2 万字）`);
+    const name = String((x && typeof x === 'object' && x.name) || '').trim().slice(0, 80);
+    return { prompt, name };
+  });
+}
+function cleanRefImages(list) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new Error('ref_images 必须是列表');
+  if (list.length > 10) throw new Error('底图最多 10 张');
+  return list.map((p) => {
+    const abs = path.resolve(String(p || ''));
+    if (String(p).includes('\0') || !IMAGE_EXT_RE.test(abs) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`底图不存在或不是图片：${p}`);
+    return abs;
+  });
+}
+async function promptsFromSheet(sheet) {
+  const res = await fetchCloudPrompts(String(sheet.url || ''));
+  const cols = res.columns || [];
+  let items;
+  if (Array.isArray(sheet.columns) && sheet.columns.length > 0) {
+    items = [];
+    sheet.columns.forEach((n) => {
+      const c = cols[Number(n) - 1];
+      if (!c) throw new Error(`表格没有第 ${n} 个提示词列（一共 ${cols.length} 列）`);
+      c.items.forEach((it) => items.push({ ...it, ci: n }));
+    });
+    items.sort((a, b) => a.row - b.row || a.ci - b.ci);
+  } else if (cols.length >= 2) {
+    throw new Error(`这张表有 ${cols.length} 个提示词列，请用 columns 指定要哪几列（先用 toki_read_sheet 查看）`);
+  } else {
+    items = cols.length === 1 ? cols[0].items : res.items || [];
+  }
+  return items.map((it) => ({ prompt: it.prompt, name: it.seq || '' }));
+}
+
+async function runControlCommand(cmd, args) {
+  switch (cmd) {
+    case 'ping':
+      return { pong: true };
+    case 'list_accounts': {
+      const cfg = loadConfig();
+      const now = Date.now();
+      const view = (a) => ({
+        name: a.name,
+        status: a.invalid ? '未登录/失效' : a.cooldownUntil && new Date(a.cooldownUntil).getTime() > now ? `冷却到 ${a.cooldownUntil}` : '可用',
+        generated: a.generatedCount || 0
+      });
+      return { flow: (cfg.accounts || []).map(view), gpt: (cfg.gptAccounts || []).map(view) };
+    }
+    case 'read_sheet': {
+      const res = await fetchCloudPrompts(String(args.url || ''));
+      const cols = (res.columns || []).map((c, i) => ({
+        column: i + 1,
+        header: c.header,
+        count: c.count,
+        avg_length: c.avgLen,
+        sample_names: c.items.slice(0, 3).map((x) => x.seq),
+        sample_prompt: String((c.items[0] && c.items[0].prompt) || '').slice(0, 300)
+      }));
+      return { prompt_columns: cols, single_column_count: cols.length === 0 ? (res.items || []).length : undefined };
+    }
+    case 'gpt_generate':
+    case 'flow_generate': {
+      const prompts = args.sheet ? await promptsFromSheet(args.sheet) : cleanPrompts(args.prompts);
+      cleanPrompts(prompts);
+      const refImages = cleanRefImages(args.ref_images);
+      const payload = { prompts, refImages, folder: String(args.folder || args.group_name || '').trim().slice(0, 60) };
+      return await askRenderer(cmd, payload);
+    }
+    case 'status':
+    case 'get_job':
+    case 'stop':
+      return await askRenderer(cmd, args);
+    default:
+      throw new Error(`不认识的指令：${cmd}`);
+  }
+}
+
+// ---------------- AI 放大 ----------------
+let upscaler = null;
+function getUpscaler() {
+  if (!upscaler) {
+    const { Upscaler } = require('./services/upscaler');
+    const binDir = app.isPackaged ? path.join(process.resourcesPath, 'realesrgan') : path.join(APP_ROOT, 'vendor', 'realesrgan');
+    upscaler = new Upscaler({
+      binDir,
+      onLog: (entry) => sendToUI('flow:log', entry),
+      onDone: (job) => sendToUI('gpt:image-upscaled', { taskId: job.taskId, seq: job.seq, filePath: job.filePath, width: job.width, height: job.height })
+    });
+  }
+  return upscaler;
+}
+
+function maybeUpscaleGptImage(payload) {
+  if (!payload || !payload.filePath || String(payload.taskId || '').startsWith('lv_hero_')) return; // 多镜头首图要当参考图用，不放大
+  const cfg = loadConfig();
+  const mode = cfg.gptUpscaleMode;
+  if (mode !== 'fast' && mode !== 'fine') return;
+  getUpscaler().enqueue({ filePath: payload.filePath, mode, keepOriginal: cfg.gptUpscaleKeepOriginal !== false, taskId: payload.taskId, seq: payload.seq });
+}
+
+ipcMain.handle('upscale:status', () => {
+  const u = getUpscaler();
+  return { available: u.isAvailable(), pending: u.pending(), disabledReason: u.disabledReason };
+});
+
+function getGptManager() {
+  const { gptDir } = getActiveProfileDirs();
+  if (!gptManager) {
+    const { GptAutomationManager } = require('./services/gptRunner');
+    gptManager = new GptAutomationManager({
+      profilesDir: gptDir,
+      onLog: (entry) => sendToUI('flow:log', entry),
+      onStateChange: (ev) => sendToUI('flow:state', ev)
+    });
+  } else {
+    gptManager.profilesDir = gptDir;
+  }
+  return gptManager;
+}
+
+function sendToUI(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+const ASSETS_DIR = path.join(APP_ROOT, 'assets');
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
+
+function resolveAssetIcon(iconFile) {
+  const safeName = path.basename(String(iconFile || 'cat-paw-minimal.png'));
+  const resolved = path.resolve(ASSETS_DIR, safeName);
+  if (resolved.startsWith(ASSETS_DIR + path.sep) && fs.existsSync(resolved)) {
+    return resolved;
+  }
+  return path.join(ASSETS_DIR, 'cat-paw.png');
+}
+
+function createWindow() {
+  const cfg = loadConfig();
+  const iconPath = resolveAssetIcon(cfg.theme && cfg.theme.iconFile);
+
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 820,
+    minWidth: 1024,
+    minHeight: 700,
+    frame: false,
+    show: false,
+    backgroundColor: '#0f1018',
+    title: 'Toki',
+    icon: nativeImage.createFromPath(iconPath),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      devTools: !app.isPackaged // 安装版关闭开发者工具
+    }
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('did-start-loading', () => { rendererReady = false; });
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedPrefix = `file:///${path.join(__dirname, 'renderer').replace(/\\/g, '/')}`.toLowerCase();
+    let decoded = '';
+    try {
+      decoded = decodeURI(targetUrl).toLowerCase();
+    } catch {
+      decoded = String(targetUrl || '').toLowerCase();
+    }
+    if (!decoded.startsWith(allowedPrefix)) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
+  });
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+}
+
+app.whenReady().then(() => {
+  ensureDataDirs();
+  createWindow();
+  if (loadConfig().mcpEnabled) startControlServer();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('before-quit', async () => {
+  stopControlServer();
+  try {
+    if (upscaler) upscaler.stop();
+  } catch {}
+  try {
+    if (flowManager) await flowManager.stopBatch();
+  } catch {}
+  try {
+    if (gptManager) await gptManager.stopBatch();
+  } catch {}
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+// ---------------- Window Controls ----------------
+ipcMain.on('win:minimize', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
+});
+ipcMain.on('win:maximize', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMaximized()) mainWindow.unmaximize();
+  else mainWindow.maximize();
+});
+ipcMain.on('win:close', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+});
+ipcMain.on('win:set-icon', (_, iconFile) => {
+  if (!mainWindow || mainWindow.isDestroyed() || !iconFile) return;
+  const iconPath = resolveAssetIcon(iconFile);
+  mainWindow.setIcon(nativeImage.createFromPath(iconPath));
+});
+
+// Electron 43 起，打开文件窗口不再记住上次的文件夹：这里按窗口用途自己记住
+async function showOpenDialogRemember(opts) {
+  const key = String(opts.title || 'default');
+  const cfg = loadConfig();
+  const dirs = cfg.lastDialogDirs && typeof cfg.lastDialogDirs === 'object' ? cfg.lastDialogDirs : {};
+  const last = dirs[key];
+  const finalOpts = { ...opts };
+  if (!finalOpts.defaultPath && last && fs.existsSync(last)) finalOpts.defaultPath = last;
+  const res = await dialog.showOpenDialog(mainWindow, finalOpts);
+  if (!res.canceled && res.filePaths && res.filePaths[0]) {
+    const p = res.filePaths[0];
+    let dir = p;
+    try { if (!fs.statSync(p).isDirectory()) dir = path.dirname(p); } catch { dir = path.dirname(p); }
+    saveConfig({ ...loadConfig(), lastDialogDirs: { ...dirs, [key]: dir } });
+  }
+  return res;
+}
+
+// ---------------- IPC Handlers ----------------
+
+ipcMain.handle('config:get', () => {
+  const cfg = loadConfig();
+  return {
+    config: cfg,
+    refImages: []
+  };
+});
+
+ipcMain.handle('config:save', (_, partial) => {
+  const current = loadConfig();
+  const next = { ...current, ...partial };
+  saveConfig(next);
+  if (Object.prototype.hasOwnProperty.call(partial, 'mcpEnabled')) {
+    if (partial.mcpEnabled) startControlServer();
+    else stopControlServer();
+  }
+  if (partial.theme && partial.theme.iconFile && mainWindow && !mainWindow.isDestroyed()) {
+    const iconPath = resolveAssetIcon(partial.theme.iconFile);
+    mainWindow.setIcon(nativeImage.createFromPath(iconPath));
+  }
+  return {
+    config: next,
+    refImages: []
+  };
+});
+
+ipcMain.handle('dialog:select-images', async (_, opts = {}) => {
+  const multi = opts && opts.multi !== false;
+  const res = await showOpenDialogRemember({
+    title: '选择参考底图',
+    properties: multi ? ['openFile', 'multiSelections'] : ['openFile'],
+    filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
+  });
+  if (res.canceled || res.filePaths.length === 0) return [];
+  return res.filePaths.map((p) => ({ name: path.basename(p), path: p }));
+});
+
+ipcMain.handle('dialog:select-dir', async (_, title) => {
+  const res = await showOpenDialogRemember({
+    title: title || '选择文件夹',
+    properties: ['openDirectory']
+  });
+  if (res.canceled || res.filePaths.length === 0) return null;
+  return res.filePaths[0];
+});
+
+function calcDirBytes(dirPath) {
+  let total = 0;
+  if (!dirPath || !fs.existsSync(dirPath)) return 0;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const e of entries) {
+      const full = path.join(dirPath, e.name);
+      if (e.isDirectory()) total += calcDirBytes(full);
+      else if (e.isFile()) {
+        try { total += fs.statSync(full).size; } catch {}
+      }
+    }
+  } catch {}
+  return total;
+}
+
+ipcMain.handle('cache:get-stats', () => {
+  const { flowDir, gptDir } = getActiveProfileDirs();
+  const bytes = calcDirBytes(flowDir) + calcDirBytes(gptDir) + calcDirBytes(COLOR_UNDO_DIR);
+  return { bytes, flowDir, gptDir };
+});
+
+ipcMain.handle('cache:clean', () => {
+  const { flowDir, gptDir } = getActiveProfileDirs();
+  const junkSubdirs = [
+    'Crashpad',
+    'BrowserMetrics',
+    'GrShaderCache',
+    'ShaderCache',
+    'GraphiteDawnCache',
+    path.join('Default', 'Cache'),
+    path.join('Default', 'Code Cache'),
+    path.join('Default', 'GPUCache'),
+    path.join('Default', 'DawnCache'),
+    path.join('Default', 'DawnGraphiteCache'),
+    path.join('Default', 'DawnWebGPUCache'),
+    path.join('Default', 'Service Worker', 'CacheStorage')
+  ];
+  let freedBytes = 0;
+  for (const root of [flowDir, gptDir]) {
+    if (!fs.existsSync(root)) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const profPath = path.join(root, entry.name);
+      for (const sub of junkSubdirs) {
+        const target = path.join(profPath, sub);
+        if (fs.existsSync(target)) {
+          freedBytes += calcDirBytes(target);
+          try { fs.rmSync(target, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+  }
+  if (fs.existsSync(COLOR_UNDO_DIR)) {
+    freedBytes += calcDirBytes(COLOR_UNDO_DIR);
+    try { fs.rmSync(COLOR_UNDO_DIR, { recursive: true, force: true }); } catch {}
+  }
+  const remainBytes = calcDirBytes(flowDir) + calcDirBytes(gptDir);
+  return { freedBytes, remainBytes };
+});
+
+ipcMain.handle('files:import-spreadsheet', async (_, filePath) => {
+  const { readSpreadsheetFile } = require('./services/excelReader');
+  let paths = [];
+  if (filePath) {
+    paths = Array.isArray(filePath) ? filePath : [filePath];
+  } else {
+    const res = await showOpenDialogRemember({
+      title: '选择本地表格文件 (.xlsx / .csv / .tsv)',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '表格文件', extensions: ['xlsx', 'csv', 'tsv', 'txt'] }]
+    });
+    if (res.canceled || res.filePaths.length === 0) return [];
+    paths = res.filePaths;
+  }
+  const results = [];
+  for (const p of paths) {
+    if (p && !String(p).includes('\0')) {
+      results.push(readSpreadsheetFile(path.resolve(String(p))));
+    }
+  }
+  return results;
+});
+
+ipcMain.handle('ref:scan', (_, dirPath) => {
+  return scanRefImages(dirPath);
+});
+
+// 图片写入和改名的目录兜底检查：系统目录、程序安装目录、软件数据目录一律不许动
+function isForbiddenWritePath(p) {
+  const target = path.resolve(String(p || '')).toLowerCase() + path.sep;
+  const roots = [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData, DATA_DIR, app.isPackaged ? APP_ROOT : '']
+    .filter(Boolean)
+    .map((r) => path.resolve(r).toLowerCase() + path.sep);
+  return roots.some((r) => target.startsWith(r));
+}
+
+ipcMain.handle('files:batch-rename', (_, items) => {
+  if (!Array.isArray(items) || items.length === 0) return { renamed: 0, errors: [] };
+  const tempMoves = [];
+  const errors = [];
+  const stamp = Date.now();
+  // 第一阶段：先全部改成唯一临时名，避免目标文件名互相碰撞覆盖
+  items.forEach((it, idx) => {
+    try {
+      if (!it.oldPath || !it.newPath || it.oldPath === it.newPath) return;
+      if (String(it.oldPath).includes('\0') || String(it.newPath).includes('\0')) {
+        errors.push('非法路径字符');
+        return;
+      }
+      if (!IMAGE_EXT_RE.test(it.oldPath) || !IMAGE_EXT_RE.test(it.newPath)) {
+        errors.push(`仅允许重命名图片文件: ${path.basename(it.oldPath)}`);
+        return;
+      }
+      const oldResolved = path.resolve(it.oldPath);
+      const newResolved = path.resolve(it.newPath);
+      if (isForbiddenWritePath(oldResolved) || isForbiddenWritePath(newResolved)) {
+        errors.push(`不允许改动系统或软件目录里的文件: ${path.basename(it.oldPath)}`);
+        return;
+      }
+      if (path.dirname(oldResolved) !== path.dirname(newResolved)) {
+        errors.push(`禁止跨目录重命名: ${path.basename(it.oldPath)}`);
+        return;
+      }
+      if (!fs.existsSync(oldResolved)) {
+        errors.push(`找不到文件: ${oldResolved}`);
+        return;
+      }
+      const dir = path.dirname(oldResolved);
+      const ext = path.extname(oldResolved);
+      const tmpPath = path.join(dir, `__rename_tmp_${stamp}_${idx}${ext}`);
+      fs.renameSync(oldResolved, tmpPath);
+      tempMoves.push({ tmpPath, newPath: newResolved, oldPath: oldResolved });
+    } catch (e) {
+      errors.push(`${path.basename(it.oldPath || '')}: ${e.message}`);
+    }
+  });
+  // 第二阶段：改成最终目标名（若磁盘上已存在同名文件则自动加 _dup 后缀防止覆盖）
+  let renamed = 0;
+  for (const m of tempMoves) {
+    try {
+      let finalPath = m.newPath;
+      if (fs.existsSync(finalPath)) {
+        const parsed = path.parse(finalPath);
+        let k = 1;
+        while (fs.existsSync(path.join(parsed.dir, `${parsed.name}_${k}${parsed.ext}`))) k += 1;
+        finalPath = path.join(parsed.dir, `${parsed.name}_${k}${parsed.ext}`);
+      }
+      fs.renameSync(m.tmpPath, finalPath);
+      renamed += 1;
+    } catch (e) {
+      errors.push(`${path.basename(m.oldPath)}: ${e.message}`);
+    }
+  }
+  return { renamed, errors };
+});
+
+const colorUndoStack = [];
+const COLOR_UNDO_DIR = path.join(DATA_DIR, 'color_undo_cache');
+
+ipcMain.handle('files:save-image', (_, { filePath, base64Data, undoBatchId, isCopy }) => {
+  if (!filePath || !base64Data) throw new Error('参数不完整');
+  if (String(filePath).includes('\0') || !IMAGE_EXT_RE.test(filePath)) {
+    throw new Error('仅允许写入图片文件 (.png / .jpg / .jpeg / .webp)');
+  }
+  const safeTargetPath = path.resolve(filePath);
+  if (isForbiddenWritePath(safeTargetPath)) throw new Error('不允许写入系统或软件目录');
+  if (undoBatchId) {
+    let batch = colorUndoStack.find((b) => b.id === undoBatchId);
+    if (!batch) {
+      batch = { id: undoBatchId, entries: [] };
+      colorUndoStack.push(batch);
+      // 最多保留最近 5 次调色撤销记录，防止占满磁盘
+      while (colorUndoStack.length > 5) {
+        const old = colorUndoStack.shift();
+        fs.rmSync(path.join(COLOR_UNDO_DIR, old.id), { recursive: true, force: true });
+      }
+    }
+    if (isCopy) {
+      batch.entries.push({ type: 'copy', targetPath: safeTargetPath });
+    } else if (fs.existsSync(safeTargetPath)) {
+      const batchDir = path.join(COLOR_UNDO_DIR, String(undoBatchId).replace(/[^a-zA-Z0-9_-]/g, '_'));
+      fs.mkdirSync(batchDir, { recursive: true });
+      const backupPath = path.join(batchDir, `${batch.entries.length}_${path.basename(safeTargetPath)}`);
+      fs.copyFileSync(safeTargetPath, backupPath);
+      batch.entries.push({ type: 'overwrite', targetPath: safeTargetPath, backupPath });
+    }
+  }
+  fs.mkdirSync(path.dirname(safeTargetPath), { recursive: true });
+  fs.writeFileSync(safeTargetPath, Buffer.from(base64Data, 'base64'));
+  return { ok: true, filePath: safeTargetPath };
+});
+
+ipcMain.handle('files:color-undo', () => {
+  const batch = colorUndoStack.pop();
+  if (!batch) return { restored: 0, remaining: 0 };
+  let restored = 0;
+  for (const entry of batch.entries) {
+    try {
+      if (entry.type === 'copy') {
+        if (fs.existsSync(entry.targetPath)) {
+          fs.unlinkSync(entry.targetPath);
+          restored += 1;
+        }
+      } else if (entry.type === 'overwrite' && entry.backupPath && fs.existsSync(entry.backupPath)) {
+        fs.copyFileSync(entry.backupPath, entry.targetPath);
+        restored += 1;
+      }
+    } catch {}
+  }
+  fs.rmSync(path.join(COLOR_UNDO_DIR, batch.id), { recursive: true, force: true });
+  return { restored, remaining: colorUndoStack.length };
+});
+
+ipcMain.handle('shell:open-path', (_, targetPath) => {
+  if (!targetPath || String(targetPath).includes('\0')) return;
+  const resolved = path.resolve(String(targetPath));
+  if (!fs.existsSync(resolved)) return;
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory() || IMAGE_EXT_RE.test(resolved)) {
+    shell.openPath(resolved);
+  }
+});
+
+// 只允许公网 https 地址：不允许本机或局域网（防止被拿来探测内网）
+function assertPublicHttps(u) {
+  if (u.protocol !== 'https:') throw new Error('只支持 https 开头的表格链接');
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || /^(::1?|f[cd][0-9a-f]{2}:|fe80:)/.test(host)) {
+    throw new Error('不支持本机或局域网地址，请使用公开的表格链接');
+  }
+}
+
+// 手动跟随跳转，每一跳都重新检查地址（最多 5 跳）
+async function fetchPublic(url, signal) {
+  let current = url;
+  for (let hop = 0; hop < 6; hop++) {
+    const res = await fetch(current, { signal, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      const next = new URL(res.headers.get('location'), current);
+      if (/accounts\.google\.com|ServiceLogin/i.test(next.href)) {
+        throw new Error('表格没有公开：请在表格右上角「共享」里改成「知道链接的任何人可查看」');
+      }
+      assertPublicHttps(next);
+      current = next.href;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('表格链接跳转次数过多');
+}
+
+// 读取云端表格（Google 表格链接，需开启「知道链接的任何人可查看」；也支持直接给 CSV 网址）
+function buildCloudCsvUrl(raw) {
+  const text = String(raw || '').trim();
+  let u;
+  try { u = new URL(text); } catch { throw new Error('链接格式不对，请粘贴完整的表格网址'); }
+  assertPublicHttps(u);
+  const gidMatch = (u.hash || '').match(/gid=(\d+)/) || (u.search || '').match(/gid=(\d+)/);
+  const gid = gidMatch ? gidMatch[1] : '';
+  if (u.hostname === 'docs.google.com') {
+    const pub = u.pathname.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/);
+    if (pub) return `https://docs.google.com/spreadsheets/d/e/${pub[1]}/pub?output=csv${gid ? `&gid=${gid}` : ''}`;
+    const id = u.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (id) return `https://docs.google.com/spreadsheets/d/${id[1]}/export?format=csv${gid ? `&gid=${gid}` : ''}`;
+    throw new Error('没认出这是哪张 Google 表格，请复制浏览器地址栏里的完整链接');
+  }
+  return u.toString();
+}
+
+ipcMain.handle('sheets:fetch-cloud-prompts', async (_, rawUrl) => fetchCloudPrompts(rawUrl));
+
+async function fetchCloudPrompts(rawUrl) {
+  const { rowsToPromptItems, parseDelimitedRows, extractPromptColumns } = require('./services/excelReader');
+  const csvUrl = buildCloudCsvUrl(rawUrl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  let text = '';
+  try {
+    const res = await fetchPublic(csvUrl, controller.signal);
+    if (/accounts\.google\.com|ServiceLogin/i.test(res.url || '')) throw new Error('表格没有公开：请在表格右上角「共享」里改成「知道链接的任何人可查看」');
+    if (!res.ok) throw new Error(`读取失败（HTTP ${res.status}）${res.status === 401 || res.status === 403 ? '：表格没有公开，请改成「知道链接的任何人可查看」' : res.status === 404 ? '：找不到这张表格，请检查链接是否复制完整' : ''}`);
+    const len = Number(res.headers.get('content-length') || 0);
+    if (len > 30 * 1024 * 1024) throw new Error('表格太大（超过 30MB），请拆分后再读');
+    text = await res.text();
+    if (text.length > 30 * 1024 * 1024) throw new Error('表格太大（超过 30MB），请拆分后再读');
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('读取超时，请检查网络或代理');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (/^\s*</.test(text)) throw new Error('读到的不是表格数据：请确认表格已改成「知道链接的任何人可查看」');
+  const rows = parseDelimitedRows(text, ',');
+  return { groupName: '', items: rowsToPromptItems(rows), columns: extractPromptColumns(rows) };
+}
+
+ipcMain.handle('sheets:fetch', async (_, params) => {
+  return await fetchSheetTasks(params);
+});
+
+ipcMain.handle('flow:add-account', (_, { name, proxy, cooldownHours, cookiesJson }) => {
+  const cfg = loadConfig();
+  const id = `acc_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const acc = {
+    id,
+    name: name.trim(),
+    proxy: (proxy || '').trim(),
+    cooldownHours: Number(cooldownHours) || 24,
+    cooldownUntil: null,
+    loggedIn: Boolean(cookiesJson),
+    cookiesJson: cookiesJson || ''
+  };
+  cfg.accounts.push(acc);
+  saveConfig(cfg);
+  return cfg.accounts;
+});
+
+ipcMain.handle('flow:import-cookies', async (_, rawText) => {
+  let content = rawText || '';
+  if (!content.trim()) {
+    const res = await showOpenDialogRemember({
+      title: '选择 Flow 批量导入文件 (.tsv / .txt)',
+      filters: [{ name: 'TSV/TXT', extensions: ['tsv', 'txt'] }],
+      properties: ['openFile']
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { imported: 0, accounts: loadConfig().accounts };
+    }
+    content = fs.readFileSync(res.filePaths[0], 'utf-8');
+  }
+
+  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const cfg = loadConfig();
+  let imported = 0;
+
+  for (const line of lines) {
+    const parts = line.includes('\t') ? line.split('\t') : line.split('|');
+    const name = (parts[0] || '').trim();
+    if (!name) continue;
+    // 兼容 2~4 列格式：备注 | CookieJSON 或 备注 | 分类 | 冷却 | CookieJSON
+    let cooldownHours = 24;
+    let cookiesJson = '';
+    if (parts.length >= 4) {
+      cooldownHours = Number((parts[2] || '').trim()) || 24;
+      cookiesJson = (parts[3] || '').trim();
+    } else if (parts.length === 3) {
+      const p1 = (parts[1] || '').trim();
+      const p2 = (parts[2] || '').trim();
+      if (p2.startsWith('[')) {
+        cooldownHours = Number(p1) || 24;
+        cookiesJson = p2;
+      } else {
+        cooldownHours = Number(p2) || 24;
+      }
+    } else if (parts.length === 2) {
+      const p1 = (parts[1] || '').trim();
+      if (p1.startsWith('[')) cookiesJson = p1;
+      else cooldownHours = Number(p1) || 24;
+    }
+
+    cfg.accounts.push({
+      id: `acc_${Date.now()}_${imported}`,
+      name,
+      proxy: '',
+      cooldownHours,
+      cooldownUntil: null,
+      loggedIn: Boolean(cookiesJson),
+      cookiesJson
+    });
+    imported += 1;
+  }
+
+  saveConfig(cfg);
+  return { imported, accounts: cfg.accounts };
+});
+
+ipcMain.handle('flow:delete-account', (_, accountId) => {
+  const cfg = loadConfig();
+  cfg.accounts = cfg.accounts.filter((a) => a.id !== accountId);
+  saveConfig(cfg);
+  return cfg.accounts;
+});
+
+ipcMain.handle('flow:clear-cooldown', (_, accountId) => {
+  const cfg = loadConfig();
+  cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
+  saveConfig(cfg);
+  return cfg.accounts;
+});
+
+ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
+  const cfg = loadConfig();
+  cfg.accounts = cfg.accounts.map((a) => {
+    if (a.id !== id) return a;
+    const next = { ...a };
+    if (name !== undefined) next.name = name.trim() || next.name;
+    if (cookiesJson !== undefined) {
+      next.cookiesJson = cookiesJson;
+      next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
+      next.invalid = false;
+      // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
+      const profileDir = path.join(PROFILES_DIR, id);
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    }
+    if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
+    return next;
+  });
+  saveConfig(cfg);
+  return cfg.accounts;
+});
+
+ipcMain.handle('flow:clear-pool', () => {
+  const cfg = loadConfig();
+  cfg.accounts = [];
+  saveConfig(cfg);
+  return [];
+});
+
+ipcMain.handle('flow:check-pool', async () => {
+  const cfg = loadConfig();
+  const results = await getFlowManager().checkPool(cfg.accounts, cfg.flowUrl);
+  const latest = loadConfig();
+  latest.accounts = latest.accounts.map((a) => {
+    const r = results.find((x) => x.id === a.id);
+    if (!r) return a;
+    return {
+      ...a,
+      loggedIn: r.status !== 'invalid',
+      invalid: r.status === 'invalid'
+    };
+  });
+  saveConfig(latest);
+  sendToUI('flow:accounts-updated', latest.accounts);
+  return latest.accounts;
+});
+
+ipcMain.handle('flow:open-login', async (_, accountId) => {
+  const cfg = loadConfig();
+  const acc = cfg.accounts.find((a) => a.id === accountId);
+  if (!acc) throw new Error('账号不存在');
+  const res = await getFlowManager().openLoginWindow(acc, cfg.flowUrl);
+  // 标记为已打开过登录窗口
+  cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
+  saveConfig(cfg);
+  return { ...res, accounts: cfg.accounts };
+});
+
+ipcMain.handle('flow:start-batch', async (_, { tasks, flowOutputCount }) => {
+  const cfg = loadConfig();
+  getFlowManager()
+    .startBatch({
+      tasks,
+      accounts: cfg.accounts,
+      outputDir: cfg.outputDir,
+      flowUrl: cfg.flowUrl,
+      batchSubmitSize: Number(cfg.batchSubmitSize) || 5,
+      maxConcurrency: Number(cfg.flowConcurrency) || 2,
+      unusualCooldownHours: Number(cfg.flowUnusualCooldownHours) || 1,
+      flowModel: cfg.flowModel || 'Nano Banana 2.1',
+      flowOutputCount: Number(flowOutputCount) || Number(cfg.flowOutputCount) || 1,
+      groupByDate: cfg.groupByDate !== false,
+      headless: !cfg.showBrowser,
+      onTaskUpdate: (taskId, status, info) => {
+        sendToUI('flow:task-update', { taskId, status, info });
+      },
+      onTaskFailed: (failedItem) => {
+        sendToUI('flow:task-failed', failedItem);
+      },
+      onAccountSuccess: (accountId) => {
+        const latest = loadConfig();
+        latest.accounts = latest.accounts.map((a) =>
+          a.id === accountId ? { ...a, generatedCount: (a.generatedCount || 0) + 1, invalid: false, unusualStrikes: 0 } : a
+        );
+        saveConfig(latest);
+        sendToUI('flow:accounts-updated', latest.accounts);
+      },
+      onAccountCooldown: (accountId, hours, reason) => {
+        const latest = loadConfig();
+        const nowMs = Date.now();
+        latest.accounts = latest.accounts.map((a) => {
+          if (a.id !== accountId) return a;
+          let h = Number(hours) || 1;
+          const extra = {};
+          if (reason === 'unusual') {
+            // 24 小时内反复触发「异常活动」的号，冷却时间逐次翻倍（1h → 2h → 4h，最长 8h）；成功出图后清零
+            const recent = a.lastUnusualAt && nowMs - new Date(a.lastUnusualAt).getTime() < 24 * 3600 * 1000;
+            const strikes = (recent ? Number(a.unusualStrikes) || 0 : 0) + 1;
+            h = Math.min(8, h * Math.pow(2, strikes - 1));
+            extra.unusualStrikes = strikes;
+            extra.lastUnusualAt = new Date(nowMs).toISOString();
+            sendToUI('flow:log', {
+              time: new Date().toTimeString().slice(0, 8),
+              level: 'warn',
+              message: `账号 [${a.name}] 24 小时内第 ${strikes} 次触发异常活动，冷却 ${h} 小时`
+            });
+          }
+          return { ...a, ...extra, cooldownUntil: new Date(nowMs + h * 3600 * 1000).toISOString() };
+        });
+        saveConfig(latest);
+        sendToUI('flow:accounts-updated', latest.accounts);
+      }
+    })
+    .catch((err) => {
+      sendToUI('flow:log', {
+        time: new Date().toTimeString().slice(0, 8),
+        level: 'error',
+        message: `任务异常中止: ${err.message}`
+      });
+      sendToUI('flow:state', { type: 'batch-finished' });
+    });
+  return { started: true };
+});
+
+ipcMain.handle('flow:stop-batch', async () => {
+  await getFlowManager().stopBatch();
+  return { stopping: true };
+});
+
+ipcMain.handle('flow:append-batch', async (_, { tasks }) => {
+  return getFlowManager().appendTasks(tasks);
+});
+
+// ---------------- ChatGPT 号池与生图 IPC ----------------
+
+ipcMain.handle('gpt:add-account', (_, { name, proxy, cooldownHours, cookiesJson }) => {
+  const cfg = loadConfig();
+  const id = `gpt_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const acc = {
+    id,
+    name: name.trim(),
+    proxy: (proxy || '').trim(),
+    cooldownHours: Number(cooldownHours) || 24,
+    cooldownUntil: null,
+    loggedIn: Boolean(cookiesJson),
+    cookiesJson: cookiesJson || ''
+  };
+  cfg.gptAccounts.push(acc);
+  saveConfig(cfg);
+  return cfg.gptAccounts;
+});
+
+ipcMain.handle('gpt:import-tsv', async () => {
+  const res = await showOpenDialogRemember({
+    title: '选择批量导入号池文件 (.tsv / .txt)',
+    filters: [{ name: 'TSV/TXT', extensions: ['tsv', 'txt'] }],
+    properties: ['openFile']
+  });
+  if (res.canceled || res.filePaths.length === 0) return { imported: 0, gptAccounts: loadConfig().gptAccounts };
+
+  const content = fs.readFileSync(res.filePaths[0], 'utf-8');
+  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const cfg = loadConfig();
+  let imported = 0;
+
+  for (const line of lines) {
+    const parts = line.includes('\t') ? line.split('\t') : line.split('|');
+    const name = (parts[0] || '').trim();
+    if (!name) continue;
+    const jsonCol = parts.find((p) => /^\s*[\[{]/.test(p || ''));
+    const cooldownHours = Number((parts[2] || '').trim()) || 24;
+    const cookiesJson = (jsonCol || parts[3] || '').trim();
+
+    cfg.gptAccounts.push({
+      id: `gpt_${Date.now()}_${imported}`,
+      name,
+      proxy: '',
+      cooldownHours,
+      cooldownUntil: null,
+      loggedIn: Boolean(cookiesJson),
+      cookiesJson
+    });
+    imported += 1;
+  }
+
+  saveConfig(cfg);
+  return { imported, gptAccounts: cfg.gptAccounts };
+});
+
+ipcMain.handle('gpt:delete-account', (_, accountId) => {
+  const cfg = loadConfig();
+  cfg.gptAccounts = cfg.gptAccounts.filter((a) => a.id !== accountId);
+  saveConfig(cfg);
+  return cfg.gptAccounts;
+});
+
+ipcMain.handle('gpt:clear-cooldown', (_, accountId) => {
+  const cfg = loadConfig();
+  cfg.gptAccounts = cfg.gptAccounts.map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
+  saveConfig(cfg);
+  return cfg.gptAccounts;
+});
+
+ipcMain.handle('gpt:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
+  const cfg = loadConfig();
+  cfg.gptAccounts = cfg.gptAccounts.map((a) => {
+    if (a.id !== id) return a;
+    const next = { ...a };
+    if (name !== undefined) next.name = name.trim() || next.name;
+    if (cookiesJson !== undefined) {
+      next.cookiesJson = cookiesJson;
+      next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
+      next.invalid = false;
+      // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
+      const profileDir = path.join(GPT_PROFILES_DIR, id);
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    }
+    if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
+    return next;
+  });
+  saveConfig(cfg);
+  return cfg.gptAccounts;
+});
+
+ipcMain.handle('gpt:clear-pool', () => {
+  const cfg = loadConfig();
+  cfg.gptAccounts = [];
+  saveConfig(cfg);
+  return [];
+});
+
+ipcMain.handle('gpt:check-pool', async () => {
+  const cfg = loadConfig();
+  const results = await getGptManager().checkPool(cfg.gptAccounts);
+  const latest = loadConfig();
+  latest.gptAccounts = latest.gptAccounts.map((a) => {
+    const r = results.find((x) => x.id === a.id);
+    if (!r) return a;
+    return {
+      ...a,
+      loggedIn: r.status !== 'invalid',
+      invalid: r.status === 'invalid',
+      cooldownUntil: r.status === 'cooldown' ? new Date(Date.now() + (a.cooldownHours || 24) * 3600 * 1000).toISOString() : a.cooldownUntil
+    };
+  });
+  saveConfig(latest);
+  sendToUI('gpt:accounts-updated', latest.gptAccounts);
+  return latest.gptAccounts;
+});
+
+ipcMain.handle('gpt:open-login', async (_, accountId) => {
+  const cfg = loadConfig();
+  const acc = cfg.gptAccounts.find((a) => a.id === accountId);
+  if (!acc) throw new Error('ChatGPT 账号不存在');
+  const res = await getGptManager().openLoginWindow(acc);
+  cfg.gptAccounts = cfg.gptAccounts.map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
+  saveConfig(cfg);
+  return { ...res, gptAccounts: cfg.gptAccounts };
+});
+
+ipcMain.handle('gpt:start-batch', async (_, { tasks }) => {
+  const cfg = loadConfig();
+  getGptManager()
+    .startBatch({
+      tasks,
+      accounts: cfg.gptAccounts,
+      outputDir: cfg.outputDir,
+      maxConcurrency: Number(cfg.gptConcurrency) || 4,
+      groupByDate: cfg.groupByDate !== false,
+      headless: !cfg.showBrowser,
+      onTaskUpdate: (taskId, status, info) => {
+        sendToUI('flow:task-update', { taskId, status, info });
+      },
+      onTaskFailed: (failedItem) => {
+        sendToUI('gpt:task-failed', failedItem);
+      },
+      onAccountSuccess: (accountId) => {
+        const latest = loadConfig();
+        latest.gptAccounts = latest.gptAccounts.map((a) =>
+          a.id === accountId ? { ...a, generatedCount: (a.generatedCount || 0) + 1, invalid: false } : a
+        );
+        saveConfig(latest);
+        sendToUI('gpt:accounts-updated', latest.gptAccounts);
+      },
+      onAccountInvalid: (accountId) => {
+        const latest = loadConfig();
+        latest.gptAccounts = latest.gptAccounts.map((a) =>
+          a.id === accountId ? { ...a, invalid: true, loggedIn: false } : a
+        );
+        saveConfig(latest);
+        sendToUI('gpt:accounts-updated', latest.gptAccounts);
+      },
+      onAccountCooldown: (accountId, hours) => {
+        const latest = loadConfig();
+        const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+        latest.gptAccounts = latest.gptAccounts.map((a) =>
+          a.id === accountId ? { ...a, cooldownUntil: until } : a
+        );
+        saveConfig(latest);
+        sendToUI('gpt:accounts-updated', latest.gptAccounts);
+      },
+      onImageReady: (payload) => {
+        sendToUI('gpt:image-ready', payload);
+        maybeUpscaleGptImage(payload);
+      }
+    })
+    .catch((err) => {
+      sendToUI('flow:log', {
+        time: new Date().toTimeString().slice(0, 8),
+        level: 'error',
+        message: `ChatGPT 生图异常中止: ${err.message}`
+      });
+      sendToUI('flow:state', { type: 'gpt-batch-finished' });
+    });
+  return { started: true };
+});
+
+ipcMain.handle('gpt:stop-batch', async () => {
+  await getGptManager().stopBatch();
+  return { stopping: true };
+});
+
+ipcMain.handle('gpt:append-batch', async (_, { tasks }) => {
+  return getGptManager().appendTasks(tasks);
+});

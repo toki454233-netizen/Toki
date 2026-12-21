@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>Toki</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <canvas id="particle-canvas"></canvas>
+  <header class="custom-titlebar">
+    <div class="titlebar-left"></div>
+    <div class="titlebar-right">
+      <div id="titlebar-status" class="titlebar-status" title="当前出图队列状态">
+        <span class="status-dot"></span>
+        <span id="titlebar-status-text">空闲就绪</span>
+      </div>
+      <div class="titlebar-controls">
+        <button id="win-min" title="最小化">─</button>
+        <button id="win-max" title="最大化 / 还原">□</button>
+        <button id="win-close" class="win-close" title="关闭">✕</button>
+      </div>
+    </div>
+  </header>
+  <div class="app-shell">
+    <!-- 左侧栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img id="brand-icon-img" src="../../assets/cat-paw-minimal.png" alt="cat paw" style="width:36px;height:36px;border-radius:10px;object-fit:cover;" />
+        <div>
+          <div class="brand-name">Toki</div>
+          <div class="brand-sub">多号生图工作台</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="gptgen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z"/></svg>
+          <span>GPT 出图</span>
+        </button>
+        <button class="nav-item" data-tab="workspace">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+          <span>批量 Flow</span>
+        </button>
+        <button class="nav-item" data-tab="longvideo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/></svg>
+          <span>多镜头</span>
+        </button>
+        <button class="nav-item" data-tab="rename">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+          <span>批量重命名</span>
+        </button>
+        <button class="nav-item" data-tab="color">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+          <span>批量调色</span>
+        </button>
+        <button class="nav-item" data-tab="accounts">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+          <span>账号池</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span>设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer" style="position:relative;">
+        <!-- 趴在分割线上的小猫/小狗悬浮装饰 -->
+        <div id="cat-mascot-box" class="tabby-cat-mascot" title="点击切换宠物款式~"></div>
+        <div class="stat-pill">
+          <span>可用 Flow 账号</span>
+          <strong id="sidebar-acc-count">0</strong>
+        </div>
+        <div class="stat-pill">
+          <span>可用 GPT 账号</span>
+          <strong id="sidebar-gpt-count">0</strong>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <main class="main-area">
+      <!-- 1. 内置批量生图工作表 -->
+      <section class="tab-panel" id="tab-workspace">
+        <header class="top-bar" style="gap:10px;">
+          <div>
+            <h2 style="white-space:nowrap;">批量 Flow</h2>
+          </div>
+          <div class="actions">
+            <div class="toolbar-group">
+            <label class="checkbox-inline" style="font-size:12px;" title="勾选后生图时会弹出浏览器窗口看着运行；不勾选则后台静默生图">
+              <input type="checkbox" class="chk-show-browser-sync" />
+              <span>显示界面</span>
+            </label>
+            <span class="toolbar-sep"></span>
+            <label class="checkbox-inline" style="font-size:12px;gap:2px;" title="导入表格时，超过该条数会自动拆分成下一组（默认 20，填 0 表示不拆分）">
+              <span>每组</span>
+              <input type="number" id="ws-group-size" min="0" max="200" value="20" style="width:42px;text-align:center;" />
+              <span>条</span>
+            </label>
+            <span class="toolbar-sep"></span>
+            <label class="checkbox-inline" style="font-size:12px;" title="批量生图工作表中，每个词一次生成几张图（与多镜头流水线独立）">
+              <select id="ws-flow-count" class="cfg-ws-flow-count-sync" style="width:58px;">
+                <option value="1">x1张</option>
+                <option value="2">x2张</option>
+                <option value="3">x3张</option>
+                <option value="4">x4张</option>
+              </select>
+            </label>
+            </div>
+            <button class="btn small secondary" id="btn-new-builtin-group">新建组</button>
+            <button class="btn small secondary" id="btn-import-excel" title="导入 .xlsx / .csv / .tsv 表格（也可以直接拖进窗口）">导入表格</button>
+            <details class="menu">
+              <summary class="btn small secondary" title="更多操作">⋯</summary>
+              <div class="menu-pop">
+                <button class="btn small secondary" id="btn-open-output">打开输出目录</button>
+                <button class="btn small secondary" id="btn-sync-sheet">同步外部表格</button>
+              </div>
+            </details>
+            <button class="btn small primary" id="btn-start-batch">▶ 开始出图</button>
+            <button class="btn small primary hidden" id="btn-append-batch">追加</button>
+            <button class="btn small danger hidden" id="btn-stop-batch">⏹ 停止</button>
+          </div>
+        </header>
+
+        <div id="groups-container" class="groups-list"></div>
+      </section>
+
+      <!-- 1.6 多镜头流水线 -->
+      <section class="tab-panel" id="tab-longvideo">
+        <header class="top-bar">
+          <div>
+            <h2 title="GPT 出首图 → Flow 接力出剩余镜头&#10;第 1 步：粘入 6~7 个镜头词并选 1 个镜头用 GPT 出首图；&#10;第 2 步：打勾选中满意的首图（也可直接拖入现成首图），全部镜头（含首图词）一键送入 Flow 垫图重绘出图。">多镜头</h2>
+          </div>
+          <div class="actions">
+            <label class="checkbox-inline" title="勾选后生图时会弹出浏览器窗口看着运行；不勾选则后台静默生图">
+              <input type="checkbox" class="chk-show-browser-sync" />
+              <span>显示界面</span>
+            </label>
+            <button class="btn small secondary" id="btn-lv-open-dir">打开目录</button>
+            <button class="btn small secondary" id="btn-lv-clear">清空</button>
+          </div>
+        </header>
+
+        <div id="lv-batch-bar" class="lv-batch-bar">
+          <div id="lv-batch-tabs" class="lv-batch-tabs"></div>
+          <button class="btn secondary small" id="btn-lv-new-batch">新建下一组</button>
+        </div>
+
+        <div class="card paste-controls">
+          <div class="paste-ref-row">
+            <div id="lv-init-refs-list" class="paste-refs-list"></div>
+            <div class="selected-ref-pill" id="lv-init-ref-pill" title="（可选）拖入初始人物底图给 GPT 画首图用">
+              <span class="ref-drop-label">+ 初始底图（可选）</span>
+            </div>
+            <input type="text" id="lv-folder-name" placeholder="保存子文件夹名" value="长口播批次" style="width:150px;" title="保存子文件夹名" />
+            <label class="muted" title="同一个首图词同时分发给多个不同 GPT 账号各自新开对话生成，结果全部放到右侧备选框">首图
+              <input type="number" id="lv-hero-count" value="1" min="1" max="10" style="width:52px;" />张
+            </label>
+            <label class="muted" title="多镜头流水线送入 Flow 后，每个镜头词一次生成几张图（与批量生图工作表独立）">Flow 每词
+              <select id="lv-flow-count" style="width:96px;">
+                <option value="1">1 张 (x1)</option>
+                <option value="2">2 张 (x2)</option>
+                <option value="3">3 张 (x3)</option>
+                <option value="4">4 张 (x4)</option>
+              </select>
+            </label>
+            <label class="muted" title="Flow 使用的生图模型（默认 Nano Banana 2.1）">模型
+              <select class="cfg-flow-model-sync" style="width:150px;">
+                <option value="Nano Banana 2.1">Nano Banana 2.1</option>
+                <option value="Nano Banana 3">Nano Banana 3</option>
+                <option value="Nano Banana 2">Nano Banana 2</option>
+                <option value="Imagen 4">Imagen 4</option>
+              </select>
+            </label>
+          </div>
+          <textarea id="lv-input" class="paste-textarea" style="min-height:130px;" placeholder="把付费 GPT 写好的 6~7 个镜头词整段粘到这里（支持 [生图] 格式或空行分段）..."></textarea>
+        </div>
+
+        <div class="lv-grid" style="margin-top:12px;">
+          <!-- 左：镜头列表与选首图镜头 -->
+          <div class="card">
+            <div class="top-bar" style="margin-bottom:8px;">
+              <strong class="step-title" title="左侧圆点选中哪个镜头，就用它让 GPT 出首图"><span class="step-num">1</span>镜头 · 选一个做首图</strong>
+              <div class="actions">
+                <button class="btn primary small" id="btn-lv-gen-hero">GPT 生成首图</button>
+                <button class="btn danger small hidden" id="btn-lv-stop-gpt">⏹ 停止</button>
+              </div>
+            </div>
+            <div class="top-bar" style="margin-bottom:8px;gap:8px;">
+              <span id="lv-shots-summary" class="muted" style="font-size:12px;">0 个镜头</span>
+              <div class="actions">
+                <button class="btn secondary small" id="btn-lv-clear-done">清理已完成</button>
+                <button class="btn secondary small" id="btn-lv-retry-undone">重跑未成功</button>
+              </div>
+            </div>
+            <div id="lv-shots-list" class="paste-preview-list" style="max-height:280px;"></div>
+          </div>
+
+          <!-- 右：GPT 生成的首图结果 & 一键送入 Flow -->
+          <div class="card">
+            <div class="top-bar" style="margin-bottom:8px;">
+              <strong class="step-title" title="打勾挑好首图/垫图后，全部镜头（含首图词）一键送入 Flow"><span class="step-num">2</span>挑首图 · 送入 Flow</strong>
+              <div class="actions">
+                <button class="btn secondary small" id="btn-lv-clear-heroes">清空备选</button>
+                <button class="btn primary small" id="btn-lv-run-flow">▶ 送入 Flow</button>
+                <button class="btn danger small hidden" id="btn-lv-stop-flow">⏹ 停止</button>
+              </div>
+            </div>
+            <div class="selected-ref-pill" id="lv-custom-hero-drop" style="margin-bottom:10px;width:100%;justify-content:center;border-style:dashed;" title="直接拖入或点选本地已有首图，跳过第 1 步直接送入 Flow">
+              <span class="ref-drop-label">+ 拖入或点选本地首图（可跳过第 1 步）</span>
+            </div>
+            <div id="lv-hero-gallery" class="lv-hero-gallery">
+              <div class="muted">还没有首图，先在左侧生成，或直接拖入本地图片。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 1.7 gpt出图 -->
+      <section class="tab-panel active" id="tab-gptgen">
+        <header class="top-bar">
+          <div>
+            <h2 title="免费 GPT 批量出图（支持垫图 · 无需 Muse）&#10;直接把付费 GPT 写好的词粘进来（可选拖入参考垫图），自动调度免费 GPT 号池出图，限额自动冷却切号。">GPT 出图</h2>
+          </div>
+          <div class="actions">
+            <label class="checkbox-inline" title="勾选后生图时会弹出浏览器窗口看着运行；不勾选则后台静默生图">
+              <input type="checkbox" class="chk-show-browser-sync" />
+              <span>显示界面</span>
+            </label>
+            <button class="btn small secondary" id="btn-gpt-open-dir">打开目录</button>
+            <button class="btn small secondary hidden" id="btn-gpt-clear">清空输入</button>
+            <button class="btn small primary" id="btn-gpt-start">▶ 添加并生图</button>
+            <button class="btn small danger hidden" id="btn-gpt-stop">⏹ 停止</button>
+          </div>
+        </header>
+
+        <div class="card paste-controls">
+          <div class="paste-ref-row">
+            <div id="gpt-refs-list" class="paste-refs-list"></div>
+            <div class="selected-ref-pill" id="gpt-ref-pill" title="（可选）点击选择或直接拖入参考垫图给 GPT 生图用，支持多张">
+              <span class="ref-drop-label">+ 垫图（可选，可多张）</span>
+            </div>
+            <input type="text" id="gpt-folder-name" placeholder="保存子文件夹名" value="GPT出图" style="width:150px;" title="保存子文件夹名" />
+            <span class="muted" id="gpt-summary" title="支持 [生图] 提示词 | 文件名，或空行分段"></span>
+          </div>
+          <div class="gpt-sheet-row">
+            <button class="btn small secondary" id="btn-gpt-import-sheet" title="选择本地 .xlsx / .csv / .tsv 表格，自动识别提示词列和编号列（也可以直接把表格拖进这个页面）">📄 导入表格</button>
+            <input type="text" id="gpt-sheet-url" placeholder="云端表格链接（Google 表格，需开启「知道链接的任何人可查看」）" title="粘贴 Google 表格链接，点「读取云端表格」自动扫描提示词；链接会记住，下次直接点读取，只加新词" />
+            <button class="btn small secondary" id="btn-gpt-read-cloud" title="读取云端表格里的提示词，已在列表或输入框里的词自动跳过">☁ 读取云端表格</button>
+          </div>
+          <div class="gpt-upscale-row">
+            <label title="出图下载后，在本机用 AI 把图放大 2 倍（字和线条更清晰）。快速：核显约 10 秒一张；精细：细节最好，但没有独立显卡会很慢">AI 放大
+              <select id="gpt-upscale-mode">
+                <option value="off">关闭</option>
+                <option value="fast">快速 · 2 倍（推荐）</option>
+                <option value="fine">精细 · 2 倍（需独立显卡）</option>
+              </select>
+            </label>
+            <label class="checkbox-inline" title="放大后把原图移到同目录的「原图」文件夹里"><input type="checkbox" id="gpt-upscale-keep" checked /> 保留原图</label>
+            <span class="muted" id="gpt-upscale-hint"></span>
+          </div>
+          <textarea id="gpt-input" class="paste-textarea" placeholder="把提示词直接粘进来，或点上面「导入表格 / 读取云端表格」自动填入..."></textarea>
+        </div>
+
+        <div class="card" style="margin-top:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <strong id="gpt-queue-title">任务记录</strong>
+            <div class="actions">
+              <button class="btn small secondary" id="btn-gpt-clear-done">清理已完成</button>
+              <button class="btn small secondary" id="btn-gpt-retry-undone">重跑未成功</button>
+              <button class="btn small danger" id="btn-gpt-clear-list">全部清空</button>
+            </div>
+          </div>
+          <div id="gpt-preview-list" class="paste-preview-list" style="max-height:290px;"></div>
+        </div>
+      </section>
+
+      <!-- 1.8 图片批量重命名 -->
+      <section class="tab-panel" id="tab-rename">
+        <header class="top-bar">
+          <div>
+            <h2 title="日期 + 名字 + 序号&#10;选一个文件夹即可一键统一重命名，改前可实时预览。">批量重命名</h2>
+          </div>
+          <div class="actions">
+            <button class="btn small secondary" id="btn-rename-pick-dir">选择文件夹</button>
+            <button class="btn small secondary" id="btn-rename-open-dir">打开目录</button>
+            <button class="btn small primary" id="btn-rename-apply">批量重命名</button>
+          </div>
+        </header>
+
+        <div class="card paste-controls" id="rename-drop-card">
+          <div class="paste-ref-row" style="justify-content:space-between;">
+            <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;">
+              <span class="muted">文件夹</span>
+              <input type="text" id="rename-dir-input" placeholder="点「选择文件夹」，或把图片/文件夹拖到这里" readonly style="flex:1;min-width:0;" />
+              <button class="btn secondary small" id="btn-rename-use-output">用输出目录</button>
+            </div>
+          </div>
+          <div class="paste-ref-row" style="margin-top:6px;">
+            <label class="muted">日期
+              <select id="rename-date-fmt" style="width:120px;">
+                <option value="YYYY-MM-DD">2026-12-18</option>
+                <option value="YYYYMMDD">20261218</option>
+                <option value="MM-DD">12-18</option>
+                <option value="none">不加日期</option>
+              </select>
+            </label>
+            <label class="muted">前缀
+              <input type="text" id="rename-author" value="" placeholder="你的名字（如 Toki）" style="width:150px;" />
+            </label>
+            <label class="muted">起始序号
+              <input type="number" id="rename-start-num" value="1" min="0" style="width:64px;" />
+            </label>
+            <label class="muted">位数
+              <select id="rename-pad" style="width:100px;">
+                <option value="3">3位 (001)</option>
+                <option value="2">2位 (01)</option>
+                <option value="1">不补零 (1)</option>
+              </select>
+            </label>
+            <label class="checkbox-inline" style="margin-left:4px;">
+              <input type="checkbox" id="rename-keep-orig" />
+              <span>保留原文件名</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:12px;">
+          <div class="muted" id="rename-summary" style="margin-bottom:8px;">请先选择或拖入需要重命名的图片文件夹</div>
+          <div id="rename-preview-list" class="paste-preview-list" style="max-height:380px;"></div>
+        </div>
+      </section>
+
+      <!-- 1.9 图片批量调色 -->
+      <section class="tab-panel" id="tab-color">
+        <header class="top-bar">
+          <div>
+            <h2 title="亮度 · 对比度 · 饱和度 · 白平衡&#10;选好图片后拖动滑块即可实时看效果，确认满意一键批量应用。">批量调色</h2>
+          </div>
+          <div class="actions">
+            <button class="btn small secondary" id="btn-color-pick-dir">选择文件夹</button>
+            <button class="btn small secondary" id="btn-color-open-dir">打开目录</button>
+            <button class="btn small secondary" id="btn-color-undo" disabled title="撤销上一次批量调色，恢复原图">撤销</button>
+            <button class="btn small primary" id="btn-color-apply">批量调色</button>
+          </div>
+        </header>
+
+        <div class="card paste-controls" id="color-drop-card">
+          <div class="paste-ref-row" style="justify-content:space-between;">
+            <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;">
+              <span class="muted">图片</span>
+              <input type="text" id="color-dir-input" placeholder="把图片拖到这里（可多张、可分批追加），或点「选择文件夹」" readonly style="flex:1;min-width:0;" />
+              <button class="btn secondary small" id="btn-color-use-output">用输出目录</button>
+              <button class="btn secondary small" id="btn-color-clear">清空图片</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:12px;margin-left:8px;">
+              <label class="checkbox-inline" style="cursor:pointer;">
+                <input type="radio" name="color-save-mode" value="overwrite" checked />
+                <span>覆盖原图</span>
+              </label>
+              <label class="checkbox-inline" style="cursor:pointer;">
+                <input type="radio" name="color-save-mode" value="copy" />
+                <span title="在原图旁边另存一份 _副本">另存副本</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="lv-grid" style="margin-top:12px;">
+          <div class="card">
+            <div class="top-bar" style="margin-bottom:10px;">
+              <strong>调色参数</strong>
+              <div class="actions">
+                <button class="btn secondary small" id="btn-color-reset">恢复默认</button>
+                <button class="btn secondary small hidden" id="btn-color-undo-inline" disabled>撤销</button>
+                <button class="btn primary small hidden" id="btn-color-apply-inline">批量应用到全部图片</button>
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;">
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+                  亮度
+                </span>
+                <input type="range" id="color-brightness" min="-50" max="50" value="0" style="flex:1;" />
+                <span id="val-brightness" style="width:38px;text-align:right;">0</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>
+                  对比度
+                </span>
+                <input type="range" id="color-contrast" min="-50" max="50" value="0" style="flex:1;" />
+                <span id="val-contrast" style="width:38px;text-align:right;">0</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>
+                  饱和度
+                </span>
+                <input type="range" id="color-saturate" min="-100" max="100" value="0" style="flex:1;" />
+                <span id="val-saturate" style="width:38px;text-align:right;">0</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>
+                  暖度
+                </span>
+                <input type="range" id="color-warmth" min="-50" max="50" value="0" style="flex:1;" />
+                <span id="val-warmth" style="width:38px;text-align:right;">0</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>
+                  色调
+                </span>
+                <input type="range" id="color-tint" min="-50" max="50" value="0" style="flex:1;" />
+                <span id="val-tint" style="width:38px;text-align:right;">0</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><polygon points="6 3 18 3 22 9 12 22 2 9 6 3"/><line x1="2" y1="9" x2="22" y2="9"/></svg>
+                  清晰度
+                </span>
+                <input type="range" id="color-clarity" min="-50" max="50" value="0" style="flex:1;" />
+                <span id="val-clarity" style="width:38px;text-align:right;">0</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:10px;">
+                <span style="width:105px;display:inline-flex;align-items:center;gap:6px;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M15 5.5v13M18 8v8" stroke-linecap="round"/></svg>
+                  阴影
+                </span>
+                <input type="range" id="color-shadows" min="-50" max="50" value="0" style="flex:1;" />
+                <span id="val-shadows" style="width:38px;text-align:right;">0</span>
+              </label>
+            </div>
+            <div class="muted" id="color-summary" style="margin:12px 0 6px;">请先选择文件夹（点击下方图片可切换预览）</div>
+            <div id="color-file-list" class="paste-preview-list" style="max-height:175px;"></div>
+          </div>
+
+          <div class="card" style="display:flex;flex-direction:column;">
+            <div class="top-bar" style="margin-bottom:10px;">
+              <strong>预览</strong>
+              <button class="btn secondary small" id="btn-color-compare">按住对比原图</button>
+            </div>
+            <div style="flex:1;min-height:320px;display:flex;align-items:center;justify-content:center;background:var(--input-bg);border-radius:10px;overflow:hidden;padding:8px;">
+              <canvas id="color-preview-canvas" style="max-width:100%;max-height:360px;border-radius:6px;"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 账号池管理 -->
+      <section class="tab-panel" id="tab-accounts">
+        <header class="top-bar">
+          <div>
+            <h2 title="Google Flow + ChatGPT&#10;支持直接用 Cookie 插件导出 JSON 批量导入（免手动登录），也支持弹窗登录一次永久记住。">账号池</h2>
+          </div>
+          <div class="actions">
+            
+          </div>
+        </header>
+
+        <div class="pool-toolbar">
+        <div class="pool-tabs">
+          <button class="pool-tab active" data-pool="flow"><i class="pool-dot"></i>Flow · <span id="pool-tab-flow-count">0</span></button>
+          <button class="pool-tab" data-pool="gpt"><i class="pool-dot"></i>GPT · <span id="pool-tab-gpt-count">0</span></button>
+        </div>
+        </div>
+
+        <div id="pool-panel-flow" class="pool-panel pool-flow">
+          <div class="pool-toolbar" style="justify-content:flex-end;margin-top:-46px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="muted" title="同时开几个 Flow 窗口出图">并发
+                <input type="number" id="flow-concurrency" min="1" max="10" value="2" style="width:56px;padding:5px 8px;" />
+              </label>
+              <button class="btn small pool-import" id="btn-import-flow-modal">粘贴 Cookie 导入</button>
+              <button class="btn small pool-import" id="btn-import-flow-file">文件导入</button>
+              <button class="btn small secondary" id="btn-check-flow-pool">检测状态</button>
+              <button class="btn small danger" id="btn-clear-flow-pool">清空</button>
+            </div>
+          </div>
+          <div class="card add-account-form">
+            <input type="text" id="acc-name" placeholder="Flow 备注（留空自动顺延编号）" />
+            <input type="text" id="acc-cookie" placeholder="Google Cookie JSON（选填，可直接粘贴插件导出的 Cookie）" />
+            <input type="number" id="acc-cooldown" value="24" min="1" max="72" title="限额冷却小时数" />
+            <span class="muted">小时冷却</span>
+            <button class="btn small primary" id="btn-add-account">+ 添加</button>
+          </div>
+          <div id="accounts-container" class="accounts-list-box"></div>
+        </div>
+
+        <div id="pool-panel-gpt" class="pool-panel pool-gpt hidden">
+          <div class="pool-toolbar" style="justify-content:flex-end;margin-top:-46px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="muted" title="同时开几个 GPT 窗口出图（反应人物 / 长口播首图用）">并发
+                <input type="number" id="gpt-concurrency" min="1" max="12" value="4" style="width:56px;padding:5px 8px;" />
+              </label>
+              <button class="btn small pool-import" id="btn-import-gpt-tsv">文件导入</button>
+              <button class="btn small secondary" id="btn-check-gpt-pool">检测状态</button>
+              <button class="btn small danger" id="btn-clear-gpt-pool">清空</button>
+            </div>
+          </div>
+          <div class="card add-account-form">
+            <input type="text" id="gpt-acc-name" placeholder="GPT 备注（留空自动顺延编号）" />
+            <input type="text" id="gpt-acc-cookie" placeholder="ChatGPT Cookie JSON（选填，可直接粘贴插件导出的 Cookie）" />
+            <input type="number" id="gpt-acc-cooldown" value="24" min="1" max="72" title="限额冷却小时数" />
+            <span class="muted">小时冷却</span>
+            <button class="btn small primary" id="btn-add-gpt-account">+ 添加</button>
+          </div>
+          <div id="gpt-accounts-container" class="accounts-list-box"></div>
+        </div>
+      </section>
+
+      <!-- 3. 表格与系统设置 -->
+      <section class="tab-panel" id="tab-settings">
+        <header class="top-bar">
+          <div>
+            <h2 title="表格、目录与外观设置&#10;默认已预填你的「短口播需求表」，外观主题与宠物装饰也统一收在这里管理。">设置</h2>
+          </div>
+          <div class="actions">
+            <button class="btn small secondary" id="btn-toggle-day-night">黑天模式</button>
+            <button class="btn small secondary" id="btn-open-theme">主题与装饰</button>
+            <button class="btn small primary" id="btn-save-settings">保存设置</button>
+          </div>
+        </header>
+
+        <div class="settings-grid">
+          <div class="card form-card mcp-card">
+            <h3>AI 软件控制（MCP）</h3>
+            <label class="checkbox-inline" style="flex-direction:row;align-items:center;gap:8px;color:var(--text);">
+              <input type="checkbox" id="cfg-mcp-enabled" /> 允许 AI 软件控制 Toki
+            </label>
+            <p class="muted mcp-tip">打开后，Claude、ChatGPT 电脑版、Antigravity、Cursor 等支持 MCP 的 AI 软件可以让 Toki 出图、查进度、停止、读表格。只接受本机、带口令的请求；关掉开关立即失效。出图会消耗账号额度。</p>
+            <label>你用的 AI 软件
+              <select id="mcp-client">
+                <option value="claude">Claude 桌面版 / Claude Code</option>
+                <option value="antigravity">Antigravity（反重力）</option>
+                <option value="chatgpt">ChatGPT 电脑版 / Codex</option>
+                <option value="other">其他（Cursor 等）</option>
+              </select>
+            </label>
+            <p class="muted mcp-tip" id="mcp-client-tip"></p>
+            <label>把下面这段加进去
+              <textarea id="mcp-config-snippet" class="mcp-snippet" readonly rows="8"></textarea>
+            </label>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button class="btn small secondary" id="btn-copy-mcp-config">复制配置</button>
+              <span class="muted" id="mcp-status-text"></span>
+            </div>
+          </div>
+          <div class="card form-card">
+            <h3>Google 表格</h3>
+            <label>表格 ID（Spreadsheet ID）
+              <input type="text" id="cfg-sheet-id" />
+            </label>
+            <label>工作表名称（Tab 名）
+              <input type="text" id="cfg-sheet-name" />
+            </label>
+            <div class="row-2">
+              <label>领取人筛选（D 列，留空则全部）
+                <input type="text" id="cfg-assignee" />
+              </label>
+              <label>每组条数
+                <input type="number" id="cfg-group-size" min="1" max="100" />
+              </label>
+            </div>
+            <label>每批连续提交词数（默认 5，连放 5 个词后再一起等）
+              <input type="number" id="cfg-batch-submit" min="1" max="10" />
+            </label>
+            <label>触发「异常活动」后的冷却小时数（默认 1，同一号 24 小时内反复触发会自动翻倍，最长 8 小时）
+              <input type="number" id="cfg-unusual-cooldown" min="0.25" max="8" step="0.25" />
+            </label>
+            <label class="checkbox-inline" style="flex-direction:row;align-items:center;gap:8px;color:var(--text);">
+              <input type="checkbox" id="cfg-group-by-date" />
+              <span>按「日期 / 组别」自动建子文件夹（如 2026-12-18/组名/）</span>
+            </label>
+            <div style="display:flex;gap:10px;">
+              <label style="flex:1;">批量生图 Flow 每词出图数（工作表用）
+                <select id="cfg-flow-count" class="cfg-ws-flow-count-sync">
+                  <option value="1">1 张 (x1)</option>
+                  <option value="2">2 张 (x2)</option>
+                  <option value="3">3 张 (x3)</option>
+                  <option value="4">4 张 (x4)</option>
+                </select>
+              </label>
+              <label style="flex:1;" title="默认 Nano Banana 2.1">Flow 生图模型
+                <select class="cfg-flow-model-sync">
+                  <option value="Nano Banana 2.1">Nano Banana 2.1 (默认)</option>
+                  <option value="Nano Banana 3">Nano Banana 3</option>
+                  <option value="Nano Banana 2">Nano Banana 2</option>
+                  <option value="Imagen 4">Imagen 4</option>
+                </select>
+              </label>
+            </div>
+            <label>Google Flow 网址
+              <input type="text" id="cfg-flow-url" />
+            </label>
+          </div>
+
+          <div class="card form-card">
+            <h3>目录与缓存</h3>
+            <label>成品图片输出目录</label>
+            <div class="input-with-btn">
+              <input type="text" id="cfg-output-dir" readonly />
+              <button class="btn secondary" id="btn-pick-output-dir">选择文件夹</button>
+            </div>
+
+            <label>浏览器登录与缓存目录（默认在软件 data 目录，不占 C 盘）</label>
+            <div class="input-with-btn">
+              <input type="text" id="cfg-cache-dir" readonly placeholder="默认：软件目录/data" />
+              <button class="btn secondary" id="btn-pick-cache-dir">选择文件夹</button>
+              <button class="btn secondary" id="btn-reset-cache-dir">恢复默认</button>
+            </div>
+
+            <div style="margin-top:8px;padding-top:12px;border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span class="muted" id="cache-size-text">缓存占用：未统计</span>
+              <div class="actions">
+                <button class="btn secondary small" id="btn-refresh-cache">统计大小</button>
+                <button class="btn secondary small" id="btn-clean-cache" title="只清理网页缓存图片/临时文件，完整保留所有账号登录态">清理缓存（保留登录态）</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <details class="card log-details" style="margin-top:16px;">
+          <summary title="记录底图校验、出图状态、切号与异常恢复详情"><span>运行日志</span><span class="chev">▾</span></summary>
+          <div id="logs-container" class="logs-box" style="height:260px;"></div>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+            <button class="btn secondary small" id="btn-clear-logs">清空日志</button>
+          </div>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <!-- 底图缩略图选择弹窗 -->
+  <div id="ref-picker-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-group-title">选择绑定底图</h3>
+          <p class="muted">直接点击图片即可选中并保存</p>
+        </div>
+        <button class="btn secondary small" id="btn-close-modal">✕ 关闭</button>
+      </div>
+      <div id="modal-ref-grid" class="modal-ref-grid"></div>
+    </div>
+  </div>
+
+  <!-- 主题与粒子装饰弹窗 -->
+  <div id="theme-modal" class="modal hidden">
+    <div class="modal-card" style="width:min(760px, 94vw);max-height:90vh;overflow:auto;">
+      <div class="modal-header">
+        <div>
+          <h3>主题与装饰设置</h3>
+          <p class="muted">13 套深色 / 浅色预设一键切换，也可以自己微调颜色、粒子和图标</p>
+        </div>
+        <button class="btn secondary small" id="btn-close-theme-modal">✕ 关闭</button>
+      </div>
+
+      <div class="preset-group-label">深色系</div>
+      <div class="theme-presets">
+        <button class="btn small secondary preset-chip" data-preset="hubflow"><span class="preset-dot" style="background:linear-gradient(135deg,#3b82f6,#06b6d4);"></span>深海蓝灰</button>
+        <button class="btn small secondary preset-chip" data-preset="purple"><span class="preset-dot" style="background:linear-gradient(135deg,#7c5cff,#3b82f6);"></span>暗夜深紫</button>
+        <button class="btn small secondary preset-chip" data-preset="cyber"><span class="preset-dot" style="background:linear-gradient(135deg,#0ea5e9,#22d3ee);"></span>赛博冰蓝</button>
+        <button class="btn small secondary preset-chip" data-preset="forest"><span class="preset-dot" style="background:linear-gradient(135deg,#10b981,#34d399);"></span>翡翠墨绿</button>
+        <button class="btn small secondary preset-chip" data-preset="amber"><span class="preset-dot" style="background:linear-gradient(135deg,#d97706,#fb923c);"></span>黑金琥珀</button>
+        <button class="btn small secondary preset-chip" data-preset="graphite"><span class="preset-dot" style="background:linear-gradient(135deg,#64748b,#94a3b8);"></span>极简石墨</button>
+        <button class="btn small secondary preset-chip" data-preset="rose"><span class="preset-dot" style="background:linear-gradient(135deg,#f43f5e,#fb7185);"></span>暮色玫瑰</button>
+      </div>
+
+      <div class="preset-group-label">浅色系</div>
+      <div class="theme-presets">
+        <button class="btn small secondary preset-chip" data-preset="light"><span class="preset-dot" style="background:linear-gradient(135deg,#2563eb,#0ea5e9);"></span>极简纯白</button>
+        <button class="btn small secondary preset-chip" data-preset="cream"><span class="preset-dot" style="background:linear-gradient(135deg,#c27849,#d99b66);"></span>燕麦奶咖</button>
+        <button class="btn small secondary preset-chip" data-preset="matcha"><span class="preset-dot" style="background:linear-gradient(135deg,#16a34a,#4ade80);"></span>抹茶青提</button>
+        <button class="btn small secondary preset-chip" data-preset="ice"><span class="preset-dot" style="background:linear-gradient(135deg,#0284c7,#38bdf8);"></span>冰川雾蓝</button>
+        <button class="btn small secondary preset-chip" data-preset="sakura"><span class="preset-dot" style="background:linear-gradient(135deg,#ec4899,#fb7185);"></span>樱花浅粉</button>
+        <button class="btn small secondary preset-chip" data-preset="guava"><span class="preset-dot" style="background:linear-gradient(135deg,#66b36b 0% 45%,#e0485e 55% 100%);"></span>红心芭乐</button>
+      </div>
+
+      <div class="theme-color-grid">
+        <label class="color-item"><span>主背景色</span><input type="color" id="th-bg" /></label>
+        <label class="color-item"><span>侧边栏底色</span><input type="color" id="th-sidebar" /></label>
+        <label class="color-item"><span>卡片底色</span><input type="color" id="th-panel" /></label>
+        <label class="color-item"><span>次级/悬停底色</span><input type="color" id="th-panel2" /></label>
+        <label class="color-item"><span>输入框底色</span><input type="color" id="th-input" /></label>
+        <label class="color-item"><span>按钮高亮色</span><input type="color" id="th-primary" /></label>
+        <label class="color-item"><span>主文字颜色</span><input type="color" id="th-text" /></label>
+        <label class="color-item"><span>边框颜色</span><input type="color" id="th-border" /></label>
+      </div>
+
+      <div class="card" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">
+        <label style="font-size:13px;display:flex;align-items:center;gap:8px;">
+          <span>背景粒子效果：</span>
+          <select id="th-particle-type">
+            <option value="none">关闭粒子</option>
+            <option value="sakura">飘落樱花瓣</option>
+            <option value="snow">冬季雪花</option>
+            <option value="stars">梦幻星光</option>
+            <option value="fireflies">萤火虫微光</option>
+            <option value="bokeh">柔和光斑</option>
+            <option value="rain">夜色细雨</option>
+            <option value="paw">飘浮小猫爪</option>
+          </select>
+        </label>
+        <label style="font-size:13px;display:flex;align-items:center;gap:8px;">
+          <span>粒子数量：</span>
+          <input type="range" id="th-particle-count" min="10" max="70" value="28" />
+          <span id="th-particle-count-val" class="muted">28</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <div style="font-size:13px;margin-bottom:8px;">猫爪图标配色：</div>
+        <div id="th-icon-picker" class="icon-picker-row">
+          <img src="../../assets/cat-paw-minimal.png" data-icon="cat-paw-minimal.png" title="简约线性 · 浅色" />
+          <img src="../../assets/cat-paw-minimal-dark.png" data-icon="cat-paw-minimal-dark.png" title="简约线性 · 深色" />
+          <img src="../../assets/cat-paw-purple.png" data-icon="cat-paw-purple.png" title="暗夜深紫" />
+          <img src="../../assets/cat-paw-pink.png" data-icon="cat-paw-pink.png" title="奶油粉爪" />
+          <img src="../../assets/cat-paw-blue.png" data-icon="cat-paw-blue.png" title="赛博冰蓝" />
+          <img src="../../assets/cat-paw-black.png" data-icon="cat-paw-black.png" title="酷黑鎏金" />
+          <img src="../../assets/cat-paw-darkgrey.png" data-icon="cat-paw-darkgrey.png" title="黑底灰爪" />
+          <img src="../../assets/cat-paw-mint.png" data-icon="cat-paw-mint.png" title="清新薄荷" />
+          <img src="../../assets/cat-paw-peach.png" data-icon="cat-paw-peach.png" title="日落橘粉" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-size:13px;margin-bottom:8px;">侧边栏宠物装饰：</div>
+        <div id="th-cat-picker" class="theme-presets">
+          <button class="btn small secondary" data-cat="grey-tabby">Toki</button>
+          <button class="btn small secondary" data-cat="yellow-tabby">平安</button>
+          <button class="btn small secondary" data-cat="siamese">暹罗猫</button>
+          <button class="btn small secondary" data-cat="rottweiler">massi</button>
+          <button class="btn small secondary" data-cat="none">隐藏</button>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn secondary" id="btn-reset-theme">↺ 恢复默认</button>
+        <button class="btn primary" id="btn-save-theme">保存主题设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 粘贴 Flow Cookie 批量导入弹窗 -->
+  <div id="flow-cookie-modal" class="modal hidden">
+    <div class="modal-card" style="width:min(720px, 92vw);">
+      <div class="modal-header">
+        <div>
+          <h3>批量导入 Google Flow Cookie 账号</h3>
+          <p class="muted">每行一个号，格式：<code>备注 | 冷却小时 | Cookie JSON</code>（支持从 Cookie-Editor 插件直接复制的 JSON 压缩成单行粘贴）</p>
+        </div>
+        <button class="btn secondary small" id="btn-close-flow-cookie">✕ 关闭</button>
+      </div>
+      <textarea id="flow-cookie-textarea" class="paste-textarea" placeholder="示例（每行一个账号，用 | 或 Tab 分隔）：&#10;Flow-01 | 24 | [{&quot;name&quot;:&quot;...&quot;,&quot;domain&quot;:&quot;.google.com&quot;}]&#10;Flow-02 | 24 | [{&quot;name&quot;:&quot;...&quot;,&quot;domain&quot;:&quot;.google.com&quot;}]"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn primary" id="btn-confirm-flow-cookie">确认批量导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 账号编辑弹窗（修改 Cookie / 备注名 / 冷却小时） -->
+  <div id="edit-account-modal" class="modal hidden">
+    <div class="modal-card" style="width:min(640px, 92vw);">
+      <div class="modal-header">
+        <div>
+          <h3 id="edit-acc-title">修改账号信息 / 更新 Cookie</h3>
+          <p class="muted">直接粘贴新的 Cookie JSON 即可覆盖旧的失效 Cookie（支持单行或多行）</p>
+        </div>
+        <button class="btn secondary small" id="btn-close-edit-acc">✕ 关闭</button>
+      </div>
+      <div style="display:flex;gap:10px;">
+        <label style="flex:1;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">
+          账号备注名
+          <input type="text" id="edit-acc-name" />
+        </label>
+        <label style="width:120px;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">
+          冷却时长 (小时)
+          <input type="number" id="edit-acc-cooldown" min="1" max="72" />
+        </label>
+      </div>
+      <label style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:6px;">
+        更新 Cookie JSON（留空则保持原有登录态不变）
+        <textarea id="edit-acc-cookie" class="paste-textarea" style="min-height:150px;" placeholder="把从 Cookie-Editor 插件复制的最新 Cookie JSON 粘贴到这里..."></textarea>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn primary" id="btn-save-edit-acc">保存修改</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 反应人物：查看/手动编辑单条提示词弹窗 -->
+  <div id="edit-prompt-modal" class="modal hidden">
+    <div class="modal-card" style="width:min(680px, 92vw);">
+      <div class="modal-header">
+        <div>
+          <h3>查看 / 修改提示词</h3>
+          <p class="muted">可以手动微调提示词或修改保存文件名，保存后可直接单独重跑这一条</p>
+        </div>
+        <button class="btn secondary small" id="btn-close-edit-prompt">✕ 关闭</button>
+      </div>
+      <label style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;">
+        保存文件名（不含 .png）
+        <input type="text" id="edit-prompt-seq" />
+      </label>
+      <label style="font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:6px;">
+        完整提示词
+        <textarea id="edit-prompt-text" class="paste-textarea" style="min-height:190px;"></textarea>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn secondary" id="btn-save-edit-prompt">仅保存修改</button>
+        <button class="btn primary" id="btn-save-retry-prompt">保存并重跑这条</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+# 第三方程序和模型原样保存，不转换换行
+vendor/** -text
+*.png binary
+*.ico binary
+*.bat text eol=crlf
+*.ps1 text eol=crlf

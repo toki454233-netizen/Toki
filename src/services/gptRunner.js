@@ -247,6 +247,24 @@ class GptAutomationManager {
     await sleep(800);
   }
 
+  /** 从还没开始的排队任务里移除指定任务（AI 软件只停自己下的任务用）；正在出的不受影响 */
+  cancelTasks(ids) {
+    const set = new Set((ids || []).map(String));
+    if (!this.isRunning || set.size === 0) return { cancelled: [] };
+    const cancelled = [];
+    const keep = [];
+    for (let i = this.taskIndex; i < this.pendingTasks.length; i += 1) {
+      const t = this.pendingTasks[i];
+      if (set.has(String(t.id))) cancelled.push(t.id);
+      else keep.push(t);
+    }
+    if (cancelled.length) {
+      this.pendingTasks.splice(this.taskIndex, this.pendingTasks.length - this.taskIndex, ...keep);
+      this.log('info', `已从队列移除 ${cancelled.length} 条任务（AI 软件停止了自己的任务）`);
+    }
+    return { cancelled };
+  }
+
   appendTasks(newTasks) {
     if (!this.isRunning) return { appended: 0, total: 0 };
     let added = 0;
@@ -325,13 +343,26 @@ class GptAutomationManager {
         this.activeContexts.add(context);
         await this.applyCookiesIfNeeded(context, acc);
         page = context.pages()[0] || (await context.newPage());
-        if (headless) {
-          try {
-            const cdp = await context.newCDPSession(page);
-            const { windowId } = await cdp.send('Browser.getWindowForTarget');
-            await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-          } catch {}
+        // 出图只用这一个标签页：多余的标签页（启动时恢复的、ChatGPT 网页弹出来的空白页）一律关掉，
+        // 不然越积越多，窗口满屏、电脑变卡
+        const mainPage = page;
+        for (const extra of context.pages()) {
+          if (extra !== mainPage) await extra.close().catch(() => {});
         }
+        let closedPopups = 0;
+        context.on('page', (p) => {
+          if (p === mainPage) return;
+          p.close().catch(() => {});
+          closedPopups += 1;
+          if (closedPopups === 1) this.log('info', `[GPT通道${workerIdx + 1}] 已自动关闭 ChatGPT 弹出的空白页（之后的不再提示）`);
+        });
+        // 出图窗口一律最小化（静默模式和弹出窗口模式都一样），不挡着干活
+        try {
+          const cdp = await context.newCDPSession(page);
+          const { windowId } = await cdp.send('Browser.getWindowForTarget');
+          await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+          await cdp.detach().catch(() => {});
+        } catch {}
         await page.goto(GPT_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
         await sleep(3000);
       };

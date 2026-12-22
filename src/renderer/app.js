@@ -169,7 +169,7 @@ function renderSettings() {
   document.getElementById('cfg-group-by-date').checked = c.groupByDate !== false;
   document.getElementById('cfg-flow-url').value = c.flowUrl || '';
   document.getElementById('cfg-output-dir').value = c.outputDir || '';
-  document.getElementById('cfg-cache-dir').value = c.cacheDir || '默认（软件目录 data 文件夹，不占 C 盘）';
+  document.getElementById('cfg-cache-dir').value = c.cacheDir || '默认位置';
 }
 
 function formatCooldownLeft(cooldownUntil) {
@@ -1056,22 +1056,35 @@ document.getElementById('btn-pick-output-dir').addEventListener('click', async (
   }
 });
 
-document.getElementById('btn-pick-cache-dir').addEventListener('click', async () => {
-  const dir = await window.flowAPI.selectDir('选择浏览器缓存存放目录（建议选 D/E 盘）');
-  if (dir) {
-    const res = await window.flowAPI.saveConfig({ cacheDir: dir });
-    state.config = res.config;
-    renderSettings();
-    showToast(`缓存目录已切换为：${dir}（新开浏览器窗口即生效）`);
+// 换缓存位置：主进程会把账号登录状态一起搬过去，搬完才切换
+async function changeCacheDir(dir) {
+  const btns = ['btn-pick-cache-dir', 'btn-reset-cache-dir', 'btn-clean-cache'].map((id) => document.getElementById(id));
+  const label = btns[0].textContent;
+  btns.forEach((b) => { b.disabled = true; });
+  btns[0].textContent = '搬移中...';
+  try {
+    const res = await window.flowAPI.changeCacheDir(dir);
+    state.config.cacheDir = res.config.cacheDir;
+    document.getElementById('cfg-cache-dir').value = res.config.cacheDir || '默认位置';
+    if (res.same) showToast('已经在这个位置了，不用搬');
+    else {
+      const tail = res.leftover ? '。旧位置有少量文件没删掉，不影响使用' : '';
+      showToast(res.moved ? `已换到 ${res.dir}，${res.moved} 个账号的登录状态一起搬过去了${tail}` : `已换到 ${res.dir}`);
+    }
+  } catch (e) {
+    showToast(`没有换成，账号还在原来的位置：${String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 'error');
+  } finally {
+    btns.forEach((b) => { b.disabled = false; });
+    btns[0].textContent = label;
   }
+}
+
+document.getElementById('btn-pick-cache-dir').addEventListener('click', async () => {
+  const dir = await window.flowAPI.selectDir('选择浏览器缓存存放目录（建议选 D/E 盘，不要选 Toki 的安装文件夹）');
+  if (dir) await changeCacheDir(dir);
 });
 
-document.getElementById('btn-reset-cache-dir').addEventListener('click', async () => {
-  const res = await window.flowAPI.saveConfig({ cacheDir: '' });
-  state.config = res.config;
-  renderSettings();
-  showToast('已恢复默认缓存目录（软件目录/data）');
-});
+document.getElementById('btn-reset-cache-dir').addEventListener('click', () => changeCacheDir(''));
 
 function formatBytesMB(bytes) {
   if (!bytes || bytes <= 0) return '0 MB';
@@ -2548,6 +2561,23 @@ const THEME_PRESETS = {
     particleType: 'none',
     particleCount: 20
   },
+  xmasNight: {
+    // 圣诞夜：松针墨绿 × 酒红双拼，香槟金点缀
+    mode: 'dark',
+    bg: '#0c1c16',
+    bg2: '#2a0f16',
+    sidebarBg: '#0a1712',
+    panel: '#13261f',
+    panel2: '#1b3329',
+    inputBg: '#0b1813',
+    primary: '#c8323f',
+    accent2: '#d6ad5c',
+    text: '#f4efe4',
+    muted: '#a7b8a9',
+    border: '#2a4438',
+    particleType: 'snow',
+    particleCount: 34
+  },
   rose: {
     mode: 'dark',
     bg: '#160e16',
@@ -2643,6 +2673,23 @@ const THEME_PRESETS = {
     border: '#fbcfe8',
     particleType: 'sakura',
     particleCount: 32
+  },
+  xmasSnow: {
+    // 白雪圣诞：雪白奶油 × 冬青绿 × 莓果红双拼，香槟金点缀
+    mode: 'light',
+    bg: '#dfece2',
+    bg2: '#f6e3e2',
+    sidebarBg: '#d9e8dc',
+    panel: '#fffdf9',
+    panel2: '#e5efe7',
+    inputBg: '#fbf8f3',
+    primary: '#b4233a',
+    accent2: '#c9973f',
+    text: '#1d2b23',
+    muted: '#4f6457',
+    border: '#c3d6c7',
+    particleType: 'bokeh',
+    particleCount: 14
   },
   guava: {
     mode: 'light',
@@ -3670,13 +3717,19 @@ function mcpCount(list) {
 }
 
 function mcpTaskView(t) {
-  const statusMap = { pending: '排队', running: '生成中', done: '完成', failed: '失败' };
+  const statusMap = { pending: '排队', running: '生成中', done: '完成', failed: t.errorMsg && t.errorMsg.startsWith('已取消') ? '已取消' : '失败' };
   return { name: t.seq, status: statusMap[t.status || 'pending'] || t.status, file: t.filePath || '', error: t.errorMsg || undefined };
+}
+
+let mcpJobSeq = 0;
+function mcpNewStamp() {
+  mcpJobSeq += 1;
+  return `${Date.now()}${String(mcpJobSeq).padStart(3, '0')}`; // 同一毫秒来的请求也不会撞号
 }
 
 async function mcpGptGenerate({ prompts, refImages, folder }) {
   const folderName = folder || document.getElementById('gpt-folder-name').value.trim() || 'GPT出图';
-  const ts = Date.now();
+  const ts = mcpNewStamp();
   const newTasks = prompts.map((p, i) => ({
     id: `gpt_mcp_${ts}_${i + 1}`,
     seq: p.name || `AI_${String(i + 1).padStart(2, '0')}`,
@@ -3707,7 +3760,7 @@ async function mcpFlowGenerate({ prompts, refImages, folder }) {
   if (folder) g.name = folder;
   g.refImagePaths = [...refImages];
   g.noRef = refImages.length === 0;
-  const ts = Date.now();
+  const ts = mcpNewStamp();
   g.items = prompts.map((p, i) => ({
     id: `cell_mcp_${ts}_${i + 1}`,
     seq: p.name || String(i + 1).padStart(2, '0'),
@@ -3757,7 +3810,32 @@ function mcpStatus() {
   };
 }
 
-async function mcpStop({ target }) {
+// 只停某一个 job：还没开始的从队列里移除并标成「已取消」，正在出的让它出完（中途打断会浪费额度）
+async function mcpStopJob(jobId) {
+  const job = state.mcpJobs.get(String(jobId));
+  if (!job) throw new Error('找不到这个 job_id（Toki 重启后之前的 job 会失效）');
+  const list = job.type === 'gpt' ? state.gptTasks : ((state.builtinGroups.find((x) => x.id === job.groupId) || {}).items || []);
+  const tasks = job.taskIds.map((id) => list.find((t) => t.id === id)).filter(Boolean);
+  const pendingIds = tasks.filter((t) => (t.status || 'pending') === 'pending').map((t) => t.id);
+  const res = await window.flowAPI.mcpCancelTasks({ type: job.type, ids: pendingIds });
+  const removed = new Set((res && res.cancelled) || []);
+  // 队列已经不在跑时，排队中的任务本来就不会再执行，同样标成已取消
+  const queueRunning = job.type === 'gpt' ? Boolean(state.gptRunning) : Boolean(state.isRunning);
+  for (const t of tasks) {
+    if ((t.status || 'pending') === 'pending' && (removed.has(t.id) || !queueRunning)) {
+      t.status = 'failed';
+      t.errorMsg = '已取消（AI 软件停止了这个任务）';
+    }
+  }
+  job.cancelled = true;
+  if (job.type === 'gpt') renderGptPreview(); else { schedulePersistBuiltinGroups(); renderGroups(); }
+  const running = tasks.filter((t) => t.status === 'running').length;
+  showToast(`AI 软件停止了自己的 ${job.type === 'gpt' ? 'GPT' : 'Flow'} 任务（取消 ${tasks.filter((t) => t.errorMsg && t.errorMsg.startsWith('已取消')).length} 条）`);
+  return { job_id: jobId, cancelled: tasks.filter((t) => t.errorMsg && t.errorMsg.startsWith('已取消')).length, still_running: running, note: running ? `有 ${running} 条正在出图，会出完再停` : undefined };
+}
+
+async function mcpStop({ target, job_id }) {
+  if (job_id) return mcpStopJob(job_id);
   const t = target || 'all';
   if (t === 'gpt' || t === 'all') document.getElementById('btn-gpt-stop').click();
   if ((t === 'flow' || t === 'all') && state.isRunning) document.getElementById('btn-stop-batch').click();

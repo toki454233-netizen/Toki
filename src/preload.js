@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('flowAPI', {
   selectImages: (opts) => ipcRenderer.invoke('dialog:select-images', opts),
   importLocalSpreadsheet: (filePath) => ipcRenderer.invoke('files:import-spreadsheet', filePath),
   getCacheStats: () => ipcRenderer.invoke('cache:get-stats'),
+  changeCacheDir: (dir) => ipcRenderer.invoke('cache:change-dir', dir),
   cleanCache: () => ipcRenderer.invoke('cache:clean'),
   scanRefImages: (dirPath) => ipcRenderer.invoke('ref:scan', dirPath),
   batchRenameFiles: (items) => ipcRenderer.invoke('files:batch-rename', items),
@@ -45,6 +46,7 @@ contextBridge.exposeInMainWorld('flowAPI', {
   openGptLoginWindow: (id) => ipcRenderer.invoke('gpt:open-login', id),
   startGptBatch: (payload) => ipcRenderer.invoke('gpt:start-batch', payload),
   appendGptBatch: (payload) => ipcRenderer.invoke('gpt:append-batch', payload),
+  mcpCancelTasks: (payload) => ipcRenderer.invoke('mcp:cancel-tasks', payload),
   stopGptBatch: () => ipcRenderer.invoke('gpt:stop-batch'),
 
   onLog: (cb) => ipcRenderer.on('flow:log', (_, data) => cb(data)),

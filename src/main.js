@@ -9,10 +9,10 @@ const DATA_DIR = app.isPackaged
 process.env.TOKI_DATA_DIR = DATA_DIR;
 const MCP_DIR = app.isPackaged ? path.join(process.resourcesPath, 'mcp') : path.join(APP_ROOT, 'mcp');
 const { fetchSheetTasks } = require('./services/sheetsService');
+const cacheMove = require('./services/cacheMove');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const GPT_PROFILES_DIR = path.join(DATA_DIR, 'gpt_profiles');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
-
 const DEFAULT_CONFIG = {
   spreadsheetId: '',
   sheetName: '',
@@ -585,7 +585,7 @@ ipcMain.handle('config:get', () => {
 
 ipcMain.handle('config:save', (_, partial) => {
   const current = loadConfig();
-  const next = { ...current, ...partial };
+  const next = { ...current, ...partial, cacheDir: current.cacheDir }; // 缓存目录只能走 cache:change-dir，保证登录状态一起搬
   saveConfig(next);
   if (Object.prototype.hasOwnProperty.call(partial, 'mcpEnabled')) {
     if (partial.mcpEnabled) startControlServer();
@@ -643,29 +643,53 @@ ipcMain.handle('cache:get-stats', () => {
   return { bytes, flowDir, gptDir };
 });
 
+let cacheMoving = false;
+let poolChecking = 0;
+function assertCacheNotMoving() {
+  if (cacheMoving) throw new Error('正在搬移账号缓存，请等搬完再操作');
+}
+
+ipcMain.handle('cache:change-dir', async (_, dir) => {
+  assertCacheNotMoving();
+  const cfg = loadConfig();
+  const from = getActiveProfileDirs(cfg).base;
+  const systemReason = '不能选系统文件夹，请换一个';
+  const to = cacheMove.resolveTarget(dir, {
+    currentBase: from,
+    defaultBase: DATA_DIR,
+    forbidden: [
+      { dir: app.isPackaged ? path.dirname(process.execPath) : path.join(APP_ROOT, 'src'), reason: '不能选 Toki 的安装文件夹，更新软件时里面的登录会丢，请换一个' },
+      ...[process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData].map((d) => ({ dir: d, reason: systemReason })),
+      ...(process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'].map((d) => ({ dir: d, reason: systemReason })) : [])
+    ]
+  });
+  if (path.relative(from, to) === '') return { config: cfg, dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
+  const busy = [flowManager, gptManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
+  if (busy || poolChecking > 0) throw new Error('正在生图、检测账号，或者登录窗口还开着。请先停下并关掉窗口，再换位置');
+  cacheMoving = true;
+  try {
+    const res = await cacheMove.moveProfiles({
+      from,
+      to,
+      ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id) },
+      commit: () => saveConfig({ ...loadConfig(), cacheDir: path.relative(DATA_DIR, to) === '' ? '' : to })
+    });
+    return { ...res, config: loadConfig(), dir: to };
+  } finally {
+    cacheMoving = false;
+  }
+});
+
 ipcMain.handle('cache:clean', () => {
+  assertCacheNotMoving();
   const { flowDir, gptDir } = getActiveProfileDirs();
-  const junkSubdirs = [
-    'Crashpad',
-    'BrowserMetrics',
-    'GrShaderCache',
-    'ShaderCache',
-    'GraphiteDawnCache',
-    path.join('Default', 'Cache'),
-    path.join('Default', 'Code Cache'),
-    path.join('Default', 'GPUCache'),
-    path.join('Default', 'DawnCache'),
-    path.join('Default', 'DawnGraphiteCache'),
-    path.join('Default', 'DawnWebGPUCache'),
-    path.join('Default', 'Service Worker', 'CacheStorage')
-  ];
   let freedBytes = 0;
   for (const root of [flowDir, gptDir]) {
     if (!fs.existsSync(root)) continue;
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const profPath = path.join(root, entry.name);
-      for (const sub of junkSubdirs) {
+      for (const sub of cacheMove.JUNK_SUBDIRS) {
         const target = path.join(profPath, sub);
         if (fs.existsSync(target)) {
           freedBytes += calcDirBytes(target);
@@ -1014,6 +1038,7 @@ ipcMain.handle('flow:clear-cooldown', (_, accountId) => {
 });
 
 ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
   cfg.accounts = cfg.accounts.map((a) => {
     if (a.id !== id) return a;
@@ -1024,7 +1049,7 @@ ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours
       next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
       next.invalid = false;
       // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
-      const profileDir = path.join(PROFILES_DIR, id);
+      const profileDir = path.join(getActiveProfileDirs(cfg).flowDir, id);
       fs.rmSync(profileDir, { recursive: true, force: true });
     }
     if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
@@ -1042,8 +1067,10 @@ ipcMain.handle('flow:clear-pool', () => {
 });
 
 ipcMain.handle('flow:check-pool', async () => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
-  const results = await getFlowManager().checkPool(cfg.accounts, cfg.flowUrl);
+  poolChecking++;
+  const results = await getFlowManager().checkPool(cfg.accounts, cfg.flowUrl).finally(() => { poolChecking--; });
   const latest = loadConfig();
   latest.accounts = latest.accounts.map((a) => {
     const r = results.find((x) => x.id === a.id);
@@ -1060,6 +1087,7 @@ ipcMain.handle('flow:check-pool', async () => {
 });
 
 ipcMain.handle('flow:open-login', async (_, accountId) => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
   const acc = cfg.accounts.find((a) => a.id === accountId);
   if (!acc) throw new Error('账号不存在');
@@ -1071,6 +1099,7 @@ ipcMain.handle('flow:open-login', async (_, accountId) => {
 });
 
 ipcMain.handle('flow:start-batch', async (_, { tasks, flowOutputCount }) => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
   getFlowManager()
     .startBatch({
@@ -1216,6 +1245,7 @@ ipcMain.handle('gpt:clear-cooldown', (_, accountId) => {
 });
 
 ipcMain.handle('gpt:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
   cfg.gptAccounts = cfg.gptAccounts.map((a) => {
     if (a.id !== id) return a;
@@ -1226,7 +1256,7 @@ ipcMain.handle('gpt:update-account', (_, { id, name, cookiesJson, cooldownHours 
       next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
       next.invalid = false;
       // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
-      const profileDir = path.join(GPT_PROFILES_DIR, id);
+      const profileDir = path.join(getActiveProfileDirs(cfg).gptDir, id);
       fs.rmSync(profileDir, { recursive: true, force: true });
     }
     if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
@@ -1244,8 +1274,10 @@ ipcMain.handle('gpt:clear-pool', () => {
 });
 
 ipcMain.handle('gpt:check-pool', async () => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
-  const results = await getGptManager().checkPool(cfg.gptAccounts);
+  poolChecking++;
+  const results = await getGptManager().checkPool(cfg.gptAccounts).finally(() => { poolChecking--; });
   const latest = loadConfig();
   latest.gptAccounts = latest.gptAccounts.map((a) => {
     const r = results.find((x) => x.id === a.id);
@@ -1263,6 +1295,7 @@ ipcMain.handle('gpt:check-pool', async () => {
 });
 
 ipcMain.handle('gpt:open-login', async (_, accountId) => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
   const acc = cfg.gptAccounts.find((a) => a.id === accountId);
   if (!acc) throw new Error('ChatGPT 账号不存在');
@@ -1273,6 +1306,7 @@ ipcMain.handle('gpt:open-login', async (_, accountId) => {
 });
 
 ipcMain.handle('gpt:start-batch', async (_, { tasks }) => {
+  assertCacheNotMoving();
   const cfg = loadConfig();
   getGptManager()
     .startBatch({
@@ -1332,6 +1366,11 @@ ipcMain.handle('gpt:start-batch', async (_, { tasks }) => {
 ipcMain.handle('gpt:stop-batch', async () => {
   await getGptManager().stopBatch();
   return { stopping: true };
+});
+
+ipcMain.handle('mcp:cancel-tasks', async (_, { type, ids }) => {
+  const mgr = type === 'gpt' ? getGptManager() : getFlowManager();
+  return typeof mgr.cancelTasks === 'function' ? mgr.cancelTasks(ids) : { cancelled: [] };
 });
 
 ipcMain.handle('gpt:append-batch', async (_, { tasks }) => {

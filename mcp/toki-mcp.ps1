@@ -83,7 +83,7 @@ while ($null -ne ($line = $stdin.ReadLine())) {
     $asked = $null
     if ($msg.params) { $asked = $msg.params.protocolVersion }
     $ver = if ($Protocols -contains $asked) { $asked } else { $Protocols[0] }
-    Send-Result $msg.id ('{"protocolVersion":"' + $ver + '","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"toki","title":"Toki","version":"1.0.0"}}')
+    Send-Result $msg.id ('{"protocolVersion":"' + $ver + '","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"toki","title":"Toki","version":"1.1.0"}}')
     continue
   }
   try {

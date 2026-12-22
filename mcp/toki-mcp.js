@@ -10,7 +10,7 @@ const path = require('path');
 const http = require('http');
 const os = require('os');
 
-const SERVER_INFO = { name: 'toki', title: 'Toki 批量出图', version: '1.0.0' };
+const SERVER_INFO = { name: 'toki', title: 'Toki 批量出图', version: '1.1.0' };
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26', '2024-11-05'];
 const NOT_RUNNING = '连不上 Toki：请先打开 Toki，并在「设置 → AI 软件控制」里打开「允许 AI 软件控制 Toki」。';
 

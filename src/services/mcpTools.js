@@ -1,7 +1,7 @@
 // Toki 提供给 AI 软件的 MCP 工具清单（Toki 主程序和传话脚本共用）
 'use strict';
 
-const SERVER_INFO = { name: 'toki', title: 'Toki 批量出图', version: '1.0.0' };
+const SERVER_INFO = { name: 'toki', title: 'Toki 批量出图', version: '1.1.0' };
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = '先用 toki_status 确认 Toki 在运行；出图会消耗账号额度，开始前最好先跟用户确认数量；出图是异步的，用 toki_get_job 查看进度。';
 
@@ -87,8 +87,11 @@ const TOOLS = [
   {
     name: 'toki_stop',
     title: '停止出图',
-    description: '停止 Toki 正在进行的出图（已经出好的图不受影响）。',
-    inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['gpt', 'flow', 'all'], description: '停哪个，默认 all' } } },
+    description: '停止出图。传 job_id 时只停这一次任务（推荐，不影响别人或其他 AI 软件下的任务：还没开始的取消，正在出的出完为止）；不传 job_id 时按 target 停掉整个队列。已经出好的图不受影响。',
+    inputSchema: { type: 'object', properties: {
+      job_id: { type: 'string', description: '只停这个任务（toki_gpt_generate / toki_flow_generate 返回的 job_id）' },
+      target: { type: 'string', enum: ['gpt', 'flow', 'all'], description: '不传 job_id 时，停整个哪个队列，默认 all' }
+    } },
     annotations: { readOnlyHint: false, destructiveHint: false }
   }
 ];

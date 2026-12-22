@@ -2203,3 +2203,6 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 .mcp-snippet { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; resize: vertical; }
 
 .mcp-snippet { color: var(--text); background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
+
+/* 圣诞主题色块：绿红双拼外加一圈香槟金 */
+.preset-dot-xmas { box-shadow: 0 0 0 1.5px #d6ad5c, 0 0 6px rgba(214, 173, 92, 0.45); }

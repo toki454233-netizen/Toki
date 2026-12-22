@@ -1091,6 +1091,21 @@ class FlowAutomationManager {
     return { buf, size };
   }
 
+  /** 补救：点界面只拿到 1K 的，再用 2K 接口试一次，拿到真 2K 就覆盖 */
+  async upgrade1KTo2K(page, items, context, stopCheck) {
+    for (const it of items) {
+      if (stopCheck()) break;
+      if (!it.saved || it.method !== '1K' || !it.mediaId) continue;
+      const r = await this.fetch2KViaApi(page, it.mediaId, context, 60000);
+      if (r.buf && Math.max(r.size.w, r.size.h) >= 2000) {
+        fs.writeFileSync(it.outFile, r.buf);
+        it.method = '2K';
+        it.dims = `${r.size.w}×${r.size.h}`;
+        this.log('info', `${it.label} 已补成 2K（${it.dims}）`);
+      }
+    }
+  }
+
   async downloadBatchTiles(page, items, context, isStopped) {
     if (!items || items.length === 0) return;
     const stopCheck = () => (typeof isStopped === 'function' ? isStopped() : this.shouldStop);
@@ -1098,8 +1113,14 @@ class FlowAutomationManager {
     // 第一步：先用 Flow 自己的 2K 函数直接取图（快、稳、不碰界面）；拿不到的再走下面点界面的老办法
     let hookMissingLogged = false;
     for (const it of items) {
-      if (stopCheck() || !it.mediaId) continue;
-      const r = await this.fetch2KViaApi(page, it.mediaId, context);
+      if (stopCheck() || it.saved || !it.mediaId) continue;
+      let r = await this.fetch2KViaApi(page, it.mediaId, context);
+      if (!r.buf && r.error !== 'NO_HOOK' && !stopCheck()) {
+        // 偶发失败（网络抖动、Flow 放大接口一时没响应）：等一下再试一次，尽量不退回点界面
+        this.log('warn', `${it.label} 2K 直取失败（${r.error}），3 秒后重试`);
+        await sleep(3000);
+        r = await this.fetch2KViaApi(page, it.mediaId, context);
+      }
       if (r.buf) {
         fs.writeFileSync(it.outFile, r.buf);
         it.saved = true;
@@ -1112,7 +1133,8 @@ class FlowAutomationManager {
           hookMissingLogged = true;
         }
       } else {
-        this.log('warn', `${it.label} 2K 直取失败（${r.error}），改用点界面下载`);
+        it.directFailed = true;
+        this.log('warn', `${it.label} 2K 直取重试仍失败（${r.error}），改用点界面下载`);
       }
     }
     if (items.every((x) => x.saved)) {
@@ -1140,7 +1162,7 @@ class FlowAutomationManager {
       if (stopCheck()) break;
       if (it.saved) continue;
       // 点过一次界面后 Flow 通常就加载了放大模块，再试一次直取
-      if (hookMissingLogged && it.mediaId) {
+      if ((hookMissingLogged || it.directFailed) && it.mediaId) {
         const r = await this.fetch2KViaApi(page, it.mediaId, context);
         if (r.buf) {
           fs.writeFileSync(it.outFile, r.buf);
@@ -1241,6 +1263,8 @@ class FlowAutomationManager {
         await this.keepMinimized(page);
       }
     }
+
+    await this.upgrade1KTo2K(page, items, context, stopCheck);
 
     for (const it of items.filter((x) => !x.saved && !stopCheck())) {
       try {
@@ -1491,6 +1515,25 @@ class FlowAutomationManager {
   /**
    * 运行中动态追加新任务到队列末尾（不停机无缝续跑）
    */
+
+  /** 从还没开始的排队任务里移除指定任务（AI 软件只停自己下的任务用）；正在出的不受影响 */
+  cancelTasks(ids) {
+    const set = new Set((ids || []).map(String));
+    if (!this.isRunning || set.size === 0) return { cancelled: [] };
+    const cancelled = [];
+    const keep = [];
+    for (let i = this.queueIndex; i < this.pendingTasks.length; i += 1) {
+      const t = this.pendingTasks[i];
+      if (set.has(String(t.id))) cancelled.push(t.id);
+      else keep.push(t);
+    }
+    if (cancelled.length) {
+      this.pendingTasks.splice(this.queueIndex, this.pendingTasks.length - this.queueIndex, ...keep);
+      this.log('info', `已从队列移除 ${cancelled.length} 条任务（AI 软件停止了自己的任务）`);
+    }
+    return { cancelled };
+  }
+
   appendTasks(newTasks) {
     if (!this.isRunning) {
       return { appended: 0, total: 0 };

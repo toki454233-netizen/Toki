@@ -1,7 +1,7 @@
 // Toki 提供给 AI 软件的 MCP 工具清单（Toki 主程序和传话脚本共用）
 'use strict';
 
-const SERVER_INFO = { name: 'toki', title: 'Toki 批量出图', version: '1.1.0' };
+const SERVER_INFO = { name: 'toki', title: 'Toki 批量出图', version: '1.1.1' };
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = '先用 toki_status 确认 Toki 在运行；出图会消耗账号额度，开始前最好先跟用户确认数量；出图是异步的，用 toki_get_job 查看进度。';
 

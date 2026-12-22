@@ -2999,12 +2999,63 @@ function applyTheme(t) {
 
   renderCatMascot(theme.catStyle || 'grey-tabby');
   startParticleEngine(theme.particleType, theme.particleCount);
+  applyWallpaper(theme);
+}
+
+function applyWallpaper(theme) {
+  const wrap = document.getElementById('bg-wallpaper-wrap');
+  const img = document.getElementById('bg-wallpaper-img');
+  const root = document.documentElement.style;
+  const defaultCardOp = theme && theme.mode === 'light' ? 0.82 : 0.72;
+  const cardOp = Math.min(1, Math.max(0, Number(theme && theme.cardOpacity != null ? theme.cardOpacity : defaultCardOp)));
+  const cardBlur = Math.min(24, Math.max(0, Number(theme && theme.cardBlur != null ? theme.cardBlur : 6)));
+  root.setProperty('--card-op', String(cardOp));
+  root.setProperty('--card-op-pct', `${Math.round(cardOp * 100)}%`);
+  root.setProperty('--card-blur-filter', cardBlur > 0 ? `blur(${cardBlur}px)` : 'none');
+  if (!wrap || !img) return;
+  const wpUrl = (theme && theme.wallpaperUrl) || '';
+  const opacity = Math.min(1, Math.max(0.05, Number(theme && theme.wallpaperOpacity != null ? theme.wallpaperOpacity : 0.38)));
+  const blur = Math.min(24, Math.max(0, Number(theme && theme.wallpaperBlur != null ? theme.wallpaperBlur : 0)));
+  const wpFit = theme && theme.wallpaperFit === 'contain' ? 'contain' : 'cover';
+  const wpScale = Math.min(2.5, Math.max(0.5, Number(theme && theme.wallpaperScale != null ? theme.wallpaperScale : 1)));
+  // 铺满且虚化时略微放大，避免四周露白边；缩小时按实际比例显示
+  const blurScale = wpFit === 'cover' && wpScale >= 1 && blur > 0 ? (1 + Math.min(0.12, blur * 0.0045)) : 1;
+  const scale = wpScale * blurScale;
+  root.setProperty('--wp-opacity', String(opacity));
+  root.setProperty('--wp-blur', `${blur}px`);
+  root.setProperty('--wp-fit', wpFit);
+  root.setProperty('--wp-scale', String(scale));
+  if (wpUrl) {
+    if (img.getAttribute('src') !== wpUrl) img.src = wpUrl;
+    wrap.classList.remove('hidden');
+  } else {
+    img.removeAttribute('src');
+    wrap.classList.add('hidden');
+  }
+}
+
+function updateWallpaperPreview() {
+  const thumb = document.getElementById('th-wp-thumb');
+  const clearBtn = document.getElementById('btn-clear-wallpaper');
+  if (thumb) {
+    if (selectedWallpaperUrl) {
+      thumb.innerHTML = '';
+      const im = document.createElement('img');
+      im.src = selectedWallpaperUrl;
+      thumb.appendChild(im);
+    } else {
+      thumb.innerHTML = '<span class="muted">无壁纸</span>';
+    }
+  }
+  if (clearBtn) clearBtn.disabled = !selectedWallpaperUrl;
 }
 
 let selectedIconFile = 'cat-paw-minimal.png';
 let selectedCatStyle = 'grey-tabby';
 let selectedAccent2 = THEME_PRESETS[DEFAULT_THEME_KEY].accent2;
 var selectedBg2 = '';
+let selectedWallpaperFile = '';
+let selectedWallpaperUrl = '';
 
 function highlightActivePreset(theme) {
   const bg = String((theme && theme.bg) || '').toLowerCase();
@@ -3039,6 +3090,26 @@ function syncThemeInputs(theme) {
     b.classList.toggle('primary', b.dataset.cat === selectedCatStyle);
     b.classList.toggle('secondary', b.dataset.cat !== selectedCatStyle);
   });
+  selectedWallpaperFile = t.wallpaperFile || '';
+  selectedWallpaperUrl = t.wallpaperUrl || '';
+  const wpOpPct = Math.round(Math.min(1, Math.max(0.05, Number(t.wallpaperOpacity != null ? t.wallpaperOpacity : 0.38))) * 100);
+  const wpBlur = Math.round(Math.min(24, Math.max(0, Number(t.wallpaperBlur != null ? t.wallpaperBlur : 0))));
+  document.getElementById('th-wp-opacity').value = wpOpPct;
+  document.getElementById('th-wp-opacity-val').textContent = `${wpOpPct}%`;
+  document.getElementById('th-wp-blur').value = wpBlur;
+  document.getElementById('th-wp-blur-val').textContent = `${wpBlur}px`;
+  const defCardOp = t.mode === 'light' ? 0.82 : 0.72;
+  const cardOpPct = Math.round(Math.min(1, Math.max(0, Number(t.cardOpacity != null ? t.cardOpacity : defCardOp))) * 100);
+  document.getElementById('th-card-opacity').value = cardOpPct;
+  document.getElementById('th-card-opacity-val').textContent = `${cardOpPct}%`;
+  const cardBlur = Math.round(Math.min(24, Math.max(0, Number(t.cardBlur != null ? t.cardBlur : 6))));
+  document.getElementById('th-card-blur').value = cardBlur;
+  document.getElementById('th-card-blur-val').textContent = `${cardBlur}px`;
+  const wpScalePct = Math.round(Math.min(2.5, Math.max(0.5, Number(t.wallpaperScale != null ? t.wallpaperScale : 1))) * 100);
+  document.getElementById('th-wp-scale').value = wpScalePct;
+  document.getElementById('th-wp-scale-val').textContent = `${wpScalePct}%`;
+  document.getElementById('th-wp-fit').value = t.wallpaperFit === 'contain' ? 'contain' : 'cover';
+  updateWallpaperPreview();
   highlightActivePreset(t);
 }
 
@@ -3049,6 +3120,9 @@ function readThemeInputs() {
   const g = parseInt(bg.slice(3, 5), 16);
   const b = parseInt(bg.slice(5, 7), 16);
   const isLight = (r * 0.299 + g * 0.587 + b * 0.114) > 140;
+  const cardOpRaw = document.getElementById('th-card-opacity').value;
+  const cardBlurRaw = document.getElementById('th-card-blur').value;
+  const wpScaleRaw = document.getElementById('th-wp-scale').value;
 
   return {
     mode: isLight ? 'light' : 'dark',
@@ -3066,19 +3140,36 @@ function readThemeInputs() {
     particleType: document.getElementById('th-particle-type').value,
     particleCount: Number(document.getElementById('th-particle-count').value) || 28,
     iconFile: selectedIconFile,
-    catStyle: selectedCatStyle
+    catStyle: selectedCatStyle,
+    wallpaperFile: selectedWallpaperFile,
+    wallpaperUrl: selectedWallpaperUrl,
+    wallpaperOpacity: (Number(document.getElementById('th-wp-opacity').value) || 38) / 100,
+    wallpaperBlur: Number(document.getElementById('th-wp-blur').value) || 0,
+    wallpaperScale: Math.min(250, Math.max(50, Number(wpScaleRaw === '' ? 100 : wpScaleRaw))) / 100,
+    wallpaperFit: document.getElementById('th-wp-fit').value === 'contain' ? 'contain' : 'cover',
+    cardOpacity: Math.min(100, Math.max(0, Number(cardOpRaw === '' ? 75 : cardOpRaw))) / 100,
+    cardBlur: Math.min(24, Math.max(0, Number(cardBlurRaw === '' ? 6 : cardBlurRaw)))
   };
 }
 
 document.getElementById('btn-toggle-day-night').addEventListener('click', async () => {
   const curMode = state.config?.theme?.mode || 'dark';
   const nextPreset = curMode === 'dark' ? THEME_PRESETS.light : THEME_PRESETS[DEFAULT_THEME_KEY];
+  const curTheme = state.config?.theme || {};
   const nextTheme = {
     ...nextPreset,
-    particleType: state.config?.theme?.particleType || nextPreset.particleType,
-    particleCount: state.config?.theme?.particleCount || nextPreset.particleCount,
-    iconFile: state.config?.theme?.iconFile || 'cat-paw-minimal.png',
-    catStyle: state.config?.theme?.catStyle || 'grey-tabby'
+    particleType: curTheme.particleType || nextPreset.particleType,
+    particleCount: curTheme.particleCount || nextPreset.particleCount,
+    iconFile: curTheme.iconFile || 'cat-paw-minimal.png',
+    catStyle: curTheme.catStyle || 'grey-tabby',
+    wallpaperFile: curTheme.wallpaperFile || '',
+    wallpaperUrl: curTheme.wallpaperUrl || '',
+    wallpaperOpacity: curTheme.wallpaperOpacity != null ? curTheme.wallpaperOpacity : 0.38,
+    wallpaperBlur: curTheme.wallpaperBlur != null ? curTheme.wallpaperBlur : 0,
+    wallpaperScale: curTheme.wallpaperScale != null ? curTheme.wallpaperScale : 1,
+    wallpaperFit: curTheme.wallpaperFit === 'contain' ? 'contain' : 'cover',
+    cardOpacity: curTheme.cardOpacity,
+    cardBlur: curTheme.cardBlur
   };
   state.config.theme = nextTheme;
   applyTheme(nextTheme);
@@ -3091,6 +3182,7 @@ document.getElementById('btn-open-theme').addEventListener('click', () => {
 });
 
 document.getElementById('btn-close-theme-modal').addEventListener('click', () => {
+  applyTheme(state.config?.theme || THEME_PRESETS[DEFAULT_THEME_KEY]);
   document.getElementById('theme-modal').classList.add('hidden');
 });
 
@@ -3098,14 +3190,29 @@ document.querySelectorAll('[data-preset]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const preset = THEME_PRESETS[btn.dataset.preset];
     if (preset) {
-      const merged = { ...preset, iconFile: selectedIconFile, catStyle: selectedCatStyle };
+      const cardOpVal = document.getElementById('th-card-opacity').value;
+      const cardBlurVal = document.getElementById('th-card-blur').value;
+      const wpScaleVal = document.getElementById('th-wp-scale').value;
+      const merged = {
+        ...preset,
+        iconFile: selectedIconFile,
+        catStyle: selectedCatStyle,
+        wallpaperFile: selectedWallpaperFile,
+        wallpaperUrl: selectedWallpaperUrl,
+        wallpaperOpacity: (Number(document.getElementById('th-wp-opacity').value) || 38) / 100,
+        wallpaperBlur: Number(document.getElementById('th-wp-blur').value) || 0,
+        wallpaperScale: Math.min(250, Math.max(50, Number(wpScaleVal === '' ? 100 : wpScaleVal))) / 100,
+        wallpaperFit: document.getElementById('th-wp-fit').value === 'contain' ? 'contain' : 'cover',
+        cardOpacity: Math.min(100, Math.max(0, Number(cardOpVal === '' ? 75 : cardOpVal))) / 100,
+        cardBlur: Math.min(24, Math.max(0, Number(cardBlurVal === '' ? 6 : cardBlurVal)))
+      };
       syncThemeInputs(merged);
       applyTheme(merged);
     }
   });
 });
 
-['th-bg', 'th-sidebar', 'th-panel', 'th-panel2', 'th-input', 'th-primary', 'th-text', 'th-border', 'th-particle-type', 'th-particle-count'].forEach((id) => {
+['th-bg', 'th-sidebar', 'th-panel', 'th-panel2', 'th-input', 'th-primary', 'th-text', 'th-border', 'th-particle-type', 'th-particle-count', 'th-wp-opacity', 'th-wp-blur', 'th-wp-scale', 'th-wp-fit', 'th-card-opacity', 'th-card-blur'].forEach((id) => {
   document.getElementById(id).addEventListener('input', () => {
     if (id === 'th-primary') {
       selectedAccent2 = document.getElementById('th-primary').value;
@@ -3113,10 +3220,45 @@ document.querySelectorAll('[data-preset]').forEach((btn) => {
     if (id === 'th-particle-count') {
       document.getElementById('th-particle-count-val').textContent = document.getElementById(id).value;
     }
+    if (id === 'th-wp-opacity') {
+      document.getElementById('th-wp-opacity-val').textContent = `${document.getElementById(id).value}%`;
+    }
+    if (id === 'th-wp-blur') {
+      document.getElementById('th-wp-blur-val').textContent = `${document.getElementById(id).value}px`;
+    }
+    if (id === 'th-wp-scale') {
+      document.getElementById('th-wp-scale-val').textContent = `${document.getElementById(id).value}%`;
+    }
+    if (id === 'th-card-opacity') {
+      document.getElementById('th-card-opacity-val').textContent = `${document.getElementById(id).value}%`;
+    }
+    if (id === 'th-card-blur') {
+      document.getElementById('th-card-blur-val').textContent = `${document.getElementById(id).value}px`;
+    }
     const next = readThemeInputs();
     highlightActivePreset(next);
     applyTheme(next);
   });
+});
+
+document.getElementById('btn-pick-wallpaper').addEventListener('click', async () => {
+  try {
+    const res = await window.flowAPI.pickWallpaper();
+    if (!res) return;
+    selectedWallpaperFile = res.file;
+    selectedWallpaperUrl = res.url;
+    updateWallpaperPreview();
+    applyTheme(readThemeInputs());
+  } catch (err) {
+    showToast(`设置壁纸失败: ${err.message}`, true);
+  }
+});
+
+document.getElementById('btn-clear-wallpaper').addEventListener('click', () => {
+  selectedWallpaperFile = '';
+  selectedWallpaperUrl = '';
+  updateWallpaperPreview();
+  applyTheme(readThemeInputs());
 });
 
 document.querySelectorAll('#th-icon-picker img').forEach((im) => {
@@ -3151,7 +3293,7 @@ document.getElementById('cat-mascot-box').addEventListener('click', async () => 
 });
 
 document.getElementById('btn-reset-theme').addEventListener('click', async () => {
-  const def = { ...THEME_PRESETS[DEFAULT_THEME_KEY], iconFile: 'cat-paw-minimal.png', catStyle: 'grey-tabby' };
+  const def = { ...THEME_PRESETS[DEFAULT_THEME_KEY], iconFile: 'cat-paw-minimal.png', catStyle: 'grey-tabby', wallpaperFile: '', wallpaperUrl: '', wallpaperOpacity: 0.38, wallpaperBlur: 0, wallpaperScale: 1, wallpaperFit: 'cover', cardOpacity: 0.72, cardBlur: 6 };
   syncThemeInputs(def);
   applyTheme(def);
   state.config.theme = def;

@@ -2202,6 +2202,156 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 .mcp-card .mcp-tip { font-size: 12px; line-height: 1.6; margin: 4px 0 8px; }
 .mcp-snippet { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; resize: vertical; }
 
+body { background: linear-gradient(160deg, var(--bg) 0%, var(--bg-2) 100%) fixed; }
+.app-shell { background: transparent; }
+
+.bg-wallpaper-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.bg-wallpaper-wrap.hidden {
+  display: none;
+}
+
+#bg-wallpaper-img {
+  width: 100%;
+  height: 100%;
+  object-fit: var(--wp-fit, cover);
+  display: block;
+  opacity: var(--wp-opacity, 0.38);
+  filter: blur(var(--wp-blur, 0px));
+  transform: scale(var(--wp-scale, 1));
+  transform-origin: center;
+}
+
+.wallpaper-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.wallpaper-thumb {
+  width: 88px;
+  height: 54px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--input-bg) 80%, transparent);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.wallpaper-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.wallpaper-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.wallpaper-sliders {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  align-items: center;
+}
+
+.wp-slider-lbl {
+  min-width: 72px;
+  white-space: nowrap;
+}
+
+.wp-size-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wallpaper-sliders input[type="range"] {
+  flex: 1;
+  min-width: 80px;
+}
+
+/* 卡片 / 框体不透明度与模糊独立联动（让壁纸可按需透出来，弹窗自身保持清晰可读） */
+:root {
+  --card-op: 0.72;
+  --card-op-pct: 72%;
+  --card-blur-filter: blur(6px);
+}
+
+.main-area .card,
+.main-area .group-card,
+.main-area .accounts-list-box,
+.main-area .toolbar-group,
+.sidebar .stat-pill,
+.sidebar-footer .stat-box,
+:root[data-mode="light"] .main-area .card,
+:root[data-mode="light"] .main-area .group-card,
+:root[data-mode="light"] .main-area .accounts-list-box,
+:root[data-mode="light"] .main-area .toolbar-group,
+:root[data-mode="light"] .sidebar .stat-pill {
+  background: color-mix(in srgb, var(--panel) var(--card-op-pct), transparent);
+  backdrop-filter: var(--card-blur-filter);
+  -webkit-backdrop-filter: var(--card-blur-filter);
+}
+
+.nav-item.active {
+  background: color-mix(in srgb, var(--panel) calc(var(--card-op-pct) * 0.92 + 6%), transparent);
+  backdrop-filter: var(--card-blur-filter);
+  -webkit-backdrop-filter: var(--card-blur-filter);
+}
+
+.pool-panel .add-account-form {
+  background: color-mix(in srgb, var(--pool-c) 8%, color-mix(in srgb, var(--panel) var(--card-op-pct), transparent));
+  backdrop-filter: var(--card-blur-filter);
+  -webkit-backdrop-filter: var(--card-blur-filter);
+}
+
+.main-area input[type="text"],
+.main-area input[type="number"],
+.main-area select,
+.main-area textarea,
+.main-area .grp-paste-box {
+  background: color-mix(in srgb, var(--input-bg) calc(var(--card-op-pct) * 0.85), transparent);
+}
+
+.main-area .toolbar-group input[type="number"],
+.main-area .toolbar-group select,
+.main-area .cell-input:not(:hover):not(:focus) {
+  background: transparent;
+}
+
+.main-area .btn.secondary {
+  background: color-mix(in srgb, var(--panel-2) calc(var(--card-op-pct) * 0.85), transparent);
+}
+
+.modal-card,
+:root[data-mode="light"] .modal-card {
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.modal-card .card,
+:root[data-mode="light"] .modal-card .card {
+  background: color-mix(in srgb, var(--panel) 58%, transparent);
+}
+
 .mcp-snippet { color: var(--text); background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
 
 /* 圣诞主题色块：绿红双拼外加一圈香槟金 */

@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, safeStorage } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const APP_ROOT = path.resolve(__dirname, '..');
 // 安装版：程序目录只读，数据放到 %APPDATA%\Toki\data；开发时仍用项目里的 data
 const DATA_DIR = app.isPackaged
@@ -13,6 +14,38 @@ const cacheMove = require('./services/cacheMove');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const GPT_PROFILES_DIR = path.join(DATA_DIR, 'gpt_profiles');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const WALLPAPERS_DIR = path.join(DATA_DIR, 'wallpapers');
+const WALLPAPER_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
+
+function resolveWallpaperUrl(fileName) {
+  if (!fileName || typeof fileName !== 'string') return '';
+  const safe = path.basename(fileName);
+  if (!safe || safe === '.' || safe === '..') return '';
+  const full = path.resolve(WALLPAPERS_DIR, safe);
+  if (!full.startsWith(WALLPAPERS_DIR + path.sep) || !fs.existsSync(full)) return '';
+  return pathToFileURL(full).href;
+}
+
+function attachWallpaperUrl(cfg) {
+  const out = { ...cfg };
+  if (cfg.theme && typeof cfg.theme === 'object') {
+    out.theme = { ...cfg.theme, wallpaperUrl: resolveWallpaperUrl(cfg.theme.wallpaperFile) };
+  }
+  return out;
+}
+
+function pruneWallpapers(keepFile) {
+  try {
+    if (!fs.existsSync(WALLPAPERS_DIR)) return;
+    const keep = keepFile ? path.basename(String(keepFile)) : '';
+    for (const name of fs.readdirSync(WALLPAPERS_DIR)) {
+      if (name !== keep) {
+        try { fs.rmSync(path.join(WALLPAPERS_DIR, name), { force: true }); } catch {}
+      }
+    }
+  } catch {}
+}
+
 const DEFAULT_CONFIG = {
   spreadsheetId: '',
   sheetName: '',
@@ -578,15 +611,25 @@ async function showOpenDialogRemember(opts) {
 ipcMain.handle('config:get', () => {
   const cfg = loadConfig();
   return {
-    config: cfg,
+    config: attachWallpaperUrl(cfg),
     refImages: []
   };
 });
 
 ipcMain.handle('config:save', (_, partial) => {
   const current = loadConfig();
-  const next = { ...current, ...partial, cacheDir: current.cacheDir }; // 缓存目录只能走 cache:change-dir，保证登录状态一起搬
+  const cleanPartial = { ...partial };
+  delete cleanPartial.cacheDir; // 缓存目录只能走 cache:change-dir，保证登录状态一起搬
+  if (cleanPartial.theme && typeof cleanPartial.theme === 'object') {
+    const cleanTheme = { ...cleanPartial.theme };
+    delete cleanTheme.wallpaperUrl;
+    cleanPartial.theme = cleanTheme;
+  }
+  const next = { ...current, ...cleanPartial };
   saveConfig(next);
+  if (cleanPartial.theme && typeof cleanPartial.theme === 'object') {
+    pruneWallpapers(cleanPartial.theme.wallpaperFile || '');
+  }
   if (Object.prototype.hasOwnProperty.call(partial, 'mcpEnabled')) {
     if (partial.mcpEnabled) startControlServer();
     else stopControlServer();
@@ -596,9 +639,26 @@ ipcMain.handle('config:save', (_, partial) => {
     mainWindow.setIcon(nativeImage.createFromPath(iconPath));
   }
   return {
-    config: next,
+    config: attachWallpaperUrl(next),
     refImages: []
   };
+});
+
+ipcMain.handle('theme:pick-wallpaper', async () => {
+  const res = await showOpenDialogRemember({
+    title: '选择背景壁纸',
+    properties: ['openFile'],
+    filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }]
+  });
+  if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+  const src = res.filePaths[0];
+  const ext = path.extname(src).toLowerCase();
+  if (!WALLPAPER_EXTS.includes(ext)) throw new Error('不支持的图片格式');
+  fs.mkdirSync(WALLPAPERS_DIR, { recursive: true });
+  const fileName = `wp_${Date.now()}${ext}`;
+  const dest = path.join(WALLPAPERS_DIR, fileName);
+  fs.copyFileSync(src, dest);
+  return { file: fileName, url: pathToFileURL(dest).href };
 });
 
 ipcMain.handle('dialog:select-images', async (_, opts = {}) => {
@@ -663,7 +723,7 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
       ...(process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'].map((d) => ({ dir: d, reason: systemReason })) : [])
     ]
   });
-  if (path.relative(from, to) === '') return { config: cfg, dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
+  if (path.relative(from, to) === '') return { config: attachWallpaperUrl(cfg), dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
   const busy = [flowManager, gptManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
   if (busy || poolChecking > 0) throw new Error('正在生图、检测账号，或者登录窗口还开着。请先停下并关掉窗口，再换位置');
   cacheMoving = true;
@@ -674,7 +734,7 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
       ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id) },
       commit: () => saveConfig({ ...loadConfig(), cacheDir: path.relative(DATA_DIR, to) === '' ? '' : to })
     });
-    return { ...res, config: loadConfig(), dir: to };
+    return { ...res, config: attachWallpaperUrl(loadConfig()), dir: to };
   } finally {
     cacheMoving = false;
   }

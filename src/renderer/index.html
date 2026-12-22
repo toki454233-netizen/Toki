@@ -8,6 +8,9 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div id="bg-wallpaper-wrap" class="bg-wallpaper-wrap hidden" aria-hidden="true">
+    <img id="bg-wallpaper-img" alt="" />
+  </div>
   <canvas id="particle-canvas"></canvas>
   <header class="custom-titlebar">
     <div class="titlebar-left"></div>
@@ -714,6 +717,52 @@
           <input type="range" id="th-particle-count" min="10" max="70" value="28" />
           <span id="th-particle-count-val" class="muted">28</span>
         </label>
+      </div>
+
+      <div class="card wallpaper-card">
+        <div class="wallpaper-row">
+          <div class="wallpaper-thumb" id="th-wp-thumb"><span class="muted">无壁纸</span></div>
+          <div class="wallpaper-controls">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:13px;font-weight:500;">自定义壁纸</span>
+              <button class="btn small secondary" type="button" id="btn-pick-wallpaper">选择图片</button>
+              <button class="btn small secondary" type="button" id="btn-clear-wallpaper">清除壁纸</button>
+            </div>
+            <div class="wallpaper-sliders">
+              <label style="font-size:12px;display:flex;align-items:center;gap:8px;">
+                <span class="wp-slider-lbl">壁纸透明度</span>
+                <input type="range" id="th-wp-opacity" min="5" max="100" step="5" value="38" />
+                <span id="th-wp-opacity-val" class="muted" style="min-width:34px;">38%</span>
+              </label>
+              <label style="font-size:12px;display:flex;align-items:center;gap:8px;">
+                <span class="wp-slider-lbl">壁纸虚化</span>
+                <input type="range" id="th-wp-blur" min="0" max="24" step="1" value="0" />
+                <span id="th-wp-blur-val" class="muted" style="min-width:34px;">0px</span>
+              </label>
+              <label style="font-size:12px;display:flex;align-items:center;gap:8px;">
+                <span class="wp-slider-lbl">卡片不透明度</span>
+                <input type="range" id="th-card-opacity" min="0" max="100" step="5" value="75" />
+                <span id="th-card-opacity-val" class="muted" style="min-width:34px;">75%</span>
+              </label>
+              <label style="font-size:12px;display:flex;align-items:center;gap:8px;">
+                <span class="wp-slider-lbl">卡片模糊</span>
+                <input type="range" id="th-card-blur" min="0" max="24" step="1" value="6" />
+                <span id="th-card-blur-val" class="muted" style="min-width:34px;">6px</span>
+              </label>
+              <div class="wp-size-row">
+                <label style="font-size:12px;display:flex;align-items:center;gap:8px;flex:1;min-width:0;">
+                  <span class="wp-slider-lbl">壁纸大小</span>
+                  <input type="range" id="th-wp-scale" min="50" max="250" step="5" value="100" />
+                  <span id="th-wp-scale-val" class="muted" style="min-width:40px;">100%</span>
+                </label>
+                <select id="th-wp-fit" style="padding:3px 8px;font-size:12px;">
+                  <option value="cover">铺满窗口</option>
+                  <option value="contain">完整显示</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="card">

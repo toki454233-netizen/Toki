@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('flowAPI', {
   windowMaximize: () => ipcRenderer.send('win:maximize'),
   windowClose: () => ipcRenderer.send('win:close'),
   setWindowIcon: (iconFile) => ipcRenderer.send('win:set-icon', iconFile),
+  pickWallpaper: () => ipcRenderer.invoke('theme:pick-wallpaper'),
   getFilePath: (file) => webUtils.getPathForFile(file),
   getConfig: () => ipcRenderer.invoke('config:get'),
   saveConfig: (partial) => ipcRenderer.invoke('config:save', partial),

@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const KINDS = ['profiles', 'gpt_profiles'];
+const KINDS = ['profiles', 'gpt_profiles', 'gemini_profiles'];
 
 // 网页缓存，不含登录状态，搬的时候跳过；「清理缓存」也用这份清单
 const JUNK_SUBDIRS = [
@@ -78,7 +78,7 @@ async function listFiles(root) {
 }
 
 /**
- * @param {{from:string,to:string,ids:{profiles:string[],gpt_profiles:string[]},commit:()=>void}} opts
+ * @param {{from:string,to:string,ids:{profiles:string[],gpt_profiles:string[],gemini_profiles:string[]},commit:()=>void}} opts
  * commit：保存新位置到设置
  */
 async function moveProfiles({ from, to, ids, commit }) {

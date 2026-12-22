@@ -76,6 +76,10 @@
           <strong id="sidebar-acc-count">0</strong>
         </div>
         <div class="stat-pill">
+          <span>可用 Gemini 账号</span>
+          <strong id="sidebar-gemini-count">0</strong>
+        </div>
+        <div class="stat-pill">
           <span>可用 GPT 账号</span>
           <strong id="sidebar-gpt-count">0</strong>
         </div>
@@ -95,6 +99,13 @@
             <label class="checkbox-inline" style="font-size:12px;" title="勾选后生图时会弹出浏览器窗口看着运行；不勾选则后台静默生图">
               <input type="checkbox" class="chk-show-browser-sync" />
               <span>显示界面</span>
+            </label>
+            <span class="toolbar-sep"></span>
+            <label class="checkbox-inline" style="font-size:12px;" title="这一批用哪个账号池出图。Flow 和 Gemini 用的是同一个画图模型，工作组、底图、文件夹和编号都一样">
+              <select id="ws-engine" style="width:92px;">
+                <option value="flow">用 Flow</option>
+                <option value="gemini">用 Gemini</option>
+              </select>
             </label>
             <span class="toolbar-sep"></span>
             <label class="checkbox-inline" style="font-size:12px;gap:2px;" title="导入表格时，超过该条数会自动拆分成下一组（默认 20，填 0 表示不拆分）">
@@ -459,7 +470,7 @@
       <section class="tab-panel" id="tab-accounts">
         <header class="top-bar">
           <div>
-            <h2 title="Google Flow + ChatGPT&#10;支持直接用 Cookie 插件导出 JSON 批量导入（免手动登录），也支持弹窗登录一次永久记住。">账号池</h2>
+            <h2 title="Google Flow + ChatGPT + Gemini&#10;支持直接用 Cookie 插件导出 JSON 批量导入（免手动登录），也支持弹窗登录一次永久记住。">账号池</h2>
           </div>
           <div class="actions">
             
@@ -469,6 +480,7 @@
         <div class="pool-toolbar">
         <div class="pool-tabs">
           <button class="pool-tab active" data-pool="flow"><i class="pool-dot"></i>Flow · <span id="pool-tab-flow-count">0</span></button>
+          <button class="pool-tab" data-pool="gemini"><i class="pool-dot"></i>Gemini · <span id="pool-tab-gemini-count">0</span></button>
           <button class="pool-tab" data-pool="gpt"><i class="pool-dot"></i>GPT · <span id="pool-tab-gpt-count">0</span></button>
         </div>
         </div>
@@ -514,6 +526,27 @@
             <button class="btn small primary" id="btn-add-gpt-account">+ 添加</button>
           </div>
           <div id="gpt-accounts-container" class="accounts-list-box"></div>
+        </div>
+
+        <div id="pool-panel-gemini" class="pool-panel pool-gemini hidden">
+          <div class="pool-toolbar" style="justify-content:flex-end;margin-top:-46px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label class="muted" title="同时开几个 Gemini 窗口出图">并发
+                <input type="number" id="gemini-concurrency" min="1" max="12" value="2" style="width:56px;padding:5px 8px;" />
+              </label>
+              <button class="btn small pool-import" id="btn-import-gemini-tsv">文件导入</button>
+              <button class="btn small secondary" id="btn-check-gemini-pool">检测状态</button>
+              <button class="btn small danger" id="btn-clear-gemini-pool">清空</button>
+            </div>
+          </div>
+          <div class="card add-account-form">
+            <input type="text" id="gemini-acc-name" placeholder="Gemini 备注（留空自动顺延编号）" />
+            <input type="text" id="gemini-acc-cookie" placeholder="Google Cookie JSON（选填，建议留空，添加后点「登录」）" />
+            <input type="number" id="gemini-acc-cooldown" value="24" min="1" max="72" title="限额冷却小时数" />
+            <span class="muted">小时冷却</span>
+            <button class="btn small primary" id="btn-add-gemini-account">+ 添加</button>
+          </div>
+          <div id="gemini-accounts-container" class="accounts-list-box"></div>
         </div>
       </section>
 

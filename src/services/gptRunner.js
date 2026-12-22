@@ -34,13 +34,17 @@ function reserveUniqueFile(baseFile, reserved) {
   const parsed = path.parse(baseFile);
   let candidate = baseFile;
   let k = 2;
-  while (reserved.has(candidate.toLowerCase()) || fs.existsSync(candidate)) {
+  while (isReserved(candidate.toLowerCase()) || fs.existsSync(candidate)) {
     candidate = path.join(parsed.dir, `${parsed.name}_${k}${parsed.ext}`);
     k += 1;
   }
   reserved.add(candidate.toLowerCase());
   return candidate;
 }
+
+// GPT 和 Gemini 可能同时往一个文件夹存图，占用的文件名要互相看得见
+const reservedSets = new Set();
+const isReserved = (key) => [...reservedSets].some((s) => s.has(key));
 
 class GptAutomationManager {
   constructor({ profilesDir, onLog, onStateChange }) {
@@ -56,8 +60,13 @@ class GptAutomationManager {
     this.currentOutputDir = '';
     this.currentGroupByDate = true;
     this.reservedFiles = new Set();
+    reservedSets.add(this.reservedFiles);
     this.runId = 0;
     this.currentRunPromise = null;
+    this.siteName = 'ChatGPT';
+    this.siteTag = 'GPT';
+    this.engine = 'gpt';
+    this.siteUrl = GPT_URL;
   }
 
   log(level, message) {
@@ -143,19 +152,19 @@ class GptAutomationManager {
       }
     }
 
-    this.log('info', `正在为 ChatGPT 账号 [${account.name}] 打开独立登录窗口...`);
+    this.log('info', `正在为 ${this.siteName} 账号 [${account.name}] 打开独立登录窗口...`);
     const context = await this.launchPersistent(account, false);
     await this.applyCookiesIfNeeded(context, account);
     this.loginContexts.set(account.id, context);
 
     context.on('close', () => {
       this.loginContexts.delete(account.id);
-      this.log('info', `ChatGPT 账号 [${account.name}] 登录窗口已关闭，登录态已保存。`);
-      this.onStateChange({ type: 'gpt-login-closed', accountId: account.id });
+      this.log('info', `${this.siteName} 账号 [${account.name}] 登录窗口已关闭，登录态已保存。`);
+      this.onStateChange({ type: `${this.engine}-login-closed`, accountId: account.id });
     });
 
     const page = context.pages()[0] || (await context.newPage());
-    await page.goto(GPT_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
     return { ok: true };
   }
 
@@ -247,6 +256,183 @@ class GptAutomationManager {
     await sleep(800);
   }
 
+  /** 这条任务存到哪 */
+  pickTargetFile(task) {
+    return reserveUniqueFile(buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate), this.reservedFiles);
+  }
+
+  /** 在网页上出一张图并存到 targetFile（存了别的文件名就把路径返回来）。额度满抛 GPT_LIMIT，没登录抛 GPT_NOT_LOGGED_IN（Gemini 等网站改写这个方法） */
+  async generateOnce({ page, task, targetFile, account, stopped }) {
+    // 强制新开一个全新空白对话框（绝不在旧对话里继续发词，防止串图/长一个样子）
+    await page.goto(`${GPT_URL}?new=${Date.now()}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await sleep(2000);
+
+    if (page.url().includes('/c/')) {
+      const newChatBtn = page.locator('[data-testid="create-new-chat-button"], a[href="/"], button[aria-label*="新聊天"], button[aria-label*="New chat"]').first();
+      if (await newChatBtn.isVisible().catch(() => false)) {
+        await newChatBtn.click().catch(() => {});
+        await sleep(1500);
+      }
+    }
+
+    // 再次确认已离开旧对话 (/c/)，确保是全新空白聊天
+    if (page.url().includes('/c/')) {
+      await page.goto('https://chatgpt.com/', { waitUntil: 'networkidle', timeout: 45000 }).catch(() => {});
+      await sleep(1500);
+    }
+
+    // 检查是否未登录（Cookie 失效或未登）
+    const needLogin = await page.locator('button[data-testid="login-button"], a:has-text("登录"), button:has-text("登录"), button:has-text("Log in")').first().isVisible().catch(() => false);
+    const editor = page.locator('div[contenteditable="true"]').first();
+    if (needLogin && !(await editor.isVisible().catch(() => false))) {
+      throw new Error('GPT_NOT_LOGGED_IN');
+    }
+
+    await editor.waitFor({ state: 'visible', timeout: 25000 });
+    await sleep(1500);
+
+    const limitHit = await page.getByText(/You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|暂时无法创建图像|会有更多额度可用/i).first().isVisible().catch(() => false);
+    if (limitHit) throw new Error('GPT_LIMIT');
+
+    if (task.refImagePaths && task.refImagePaths.length > 0) {
+      await this.attachImages(page, task.refImagePaths);
+    }
+
+    const finalPrompt = task.prompt.startsWith('请生成') || task.prompt.startsWith('Generate')
+      ? task.prompt
+      : `请生成一张图片：${task.prompt}`;
+
+    for (let t = 0; t < 3; t++) {
+      await editor.click();
+      await sleep(300);
+      await page.keyboard.press('Control+A').catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await page.keyboard.insertText(finalPrompt);
+      await sleep(600);
+      const curTxt = (await editor.innerText().catch(() => '')).trim();
+      if (curTxt.length > 5) break;
+    }
+
+    const sendBtn = page.locator('button[aria-label="发送"], button[data-testid="send-button"], button[aria-label*="Send"], button[aria-label*="发送"]').locator('visible=true').last();
+    await sendBtn.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+    if ((await sendBtn.count().catch(() => 0)) > 0 && !(await sendBtn.isDisabled().catch(() => true))) {
+      await sendBtn.click();
+    } else {
+      await page.keyboard.press('Enter');
+    }
+
+    await page.waitForFunction(
+      () => location.pathname.includes('/c/') || !!document.querySelector('button[data-testid="stop-button"], button[aria-label*="停止"], button[aria-label*="Stop"]'),
+      { timeout: 20000 }
+    );
+    this.log('info', `[${account.name}] 已确认开始生成（${page.url()}），等待画图完成...`);
+
+    const waitStart = Date.now();
+    let saved = false;
+    const getReadyImgs = () => page.evaluate(() => {
+      return Array.from(document.querySelectorAll('img')).map((im, idx) => {
+        const rect = im.getBoundingClientRect();
+        const isGenAlt = /已生成图像|Generated image/i.test(im.alt || '');
+        const isLarge = im.complete && im.naturalWidth >= 380 && im.naturalHeight >= 380 && rect.width >= 150 && rect.height >= 150;
+        if ((isGenAlt && im.complete && im.naturalWidth >= 200) || isLarge) {
+          return { idx, src: im.src, alt: im.alt, nw: im.naturalWidth, nh: im.naturalHeight };
+        }
+        return null;
+      }).filter(Boolean);
+    }).catch(() => []);
+
+    const initialImgs = await getReadyImgs();
+    const initialSrcSet = new Set(initialImgs.map((x) => x.src));
+
+    while (Date.now() - waitStart < 180000) {
+      if (stopped()) break;
+      await sleep(3000);
+
+      const hitLimit = await page.getByText(/You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|暂时无法创建图像|会有更多额度可用/i).first().isVisible().catch(() => false);
+      if (hitLimit) throw new Error('GPT_LIMIT');
+
+      const stopGeneratingVisible = await page.locator('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]').isVisible().catch(() => false);
+      if (stopGeneratingVisible) continue;
+
+      const nowImgs = await getReadyImgs();
+      const newImg = nowImgs.find((x) => !initialSrcSet.has(x.src)) || (nowImgs.length > initialImgs.length ? nowImgs[nowImgs.length - 1] : null);
+      if (!newImg) continue;
+
+      this.log('info', `[${account.name}] 检测到高清生成图 (${newImg.nw}x${newImg.nh})，正在保存...`);
+
+      // 方式 1：直接在页面内部 fetch(blob: 或 https:) 读取高清原图二进制
+      if (newImg.src) {
+        const b64 = await page.evaluate(async (url) => {
+          try {
+            const res = await fetch(url, { credentials: 'include' });
+            if (!res.ok) return null;
+            const blob = await res.blob();
+            return await new Promise((resolve) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(String(reader.result || '').split(',')[1] || null);
+              reader.readAsDataURL(blob);
+            });
+          } catch {
+            return null;
+          }
+        }, newImg.src).catch(() => null);
+
+        if (b64) {
+          fs.writeFileSync(targetFile, Buffer.from(b64, 'base64'));
+          saved = true;
+          break;
+        }
+      }
+
+      // 方式 2：悬停或点开大图找下载按钮兜底
+      const targetImg = page.locator('img').nth(newImg.idx);
+      await targetImg.scrollIntoViewIfNeeded().catch(() => {});
+      await targetImg.hover({ force: true }).catch(() => {});
+      await sleep(600);
+      const dlBtn = page.locator('button[aria-label*="Download"], button[aria-label*="下载"], a[download]').locator('visible=true').last();
+      if (await dlBtn.isVisible().catch(() => false)) {
+        try {
+          const [download] = await Promise.all([
+            page.waitForEvent('download', { timeout: 20000 }),
+            dlBtn.click({ force: true })
+          ]);
+          await download.saveAs(targetFile);
+          saved = true;
+          break;
+        } catch {}
+      }
+
+      // 方式 3：元素高清截图兜底
+      if (!saved) {
+        await targetImg.screenshot({ path: targetFile }).catch(() => {});
+        if (fs.existsSync(targetFile) && fs.statSync(targetFile).size > 5000) {
+          saved = true;
+          break;
+        }
+      }
+    }
+
+    if (!saved) throw new Error('等待 ChatGPT 出图超时');
+  }
+
+  /** 出图窗口一律最小化（静默模式和弹出窗口模式都一样），不挡着干活 */
+  async settleWindow(context, page) {
+    try {
+      const cdp = await context.newCDPSession(page);
+      const { windowId } = await cdp.send('Browser.getWindowForTarget');
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+      await cdp.detach().catch(() => {});
+    } catch {}
+  }
+
+  /** 打开网页后判断登录状态：ok / invalid / unknown */
+  async readLoginState(page) {
+    const needLogin = await page.locator('button[data-testid="login-button"], a:has-text("登录"), button:has-text("登录"), button:has-text("Log in")').first().isVisible().catch(() => false);
+    const hasEditor = await page.locator('div[contenteditable="true"]').first().isVisible().catch(() => false);
+    if (needLogin && !hasEditor) return 'invalid';
+    return hasEditor ? 'ok' : 'unknown';
+  }
+
   /** 从还没开始的排队任务里移除指定任务（AI 软件只停自己下的任务用）；正在出的不受影响 */
   cancelTasks(ids) {
     const set = new Set((ids || []).map(String));
@@ -272,7 +458,7 @@ class GptAutomationManager {
       this.pendingTasks.push(task);
       added += 1;
     }
-    this.log('success', `➕ 已动态追加 ${added} 条新词到 GPT 队列（队列总计 ${this.pendingTasks.length} 条）`);
+    this.log('success', `➕ 已动态追加 ${added} 条新词到 ${this.siteTag} 队列（队列总计 ${this.pendingTasks.length} 条）`);
     return { appended: added, total: this.pendingTasks.length };
   }
 
@@ -293,12 +479,12 @@ class GptAutomationManager {
     onAccountCooldown,
     onImageReady
   }) {
-    if (this.isRunning) throw new Error('ChatGPT 生图任务已在运行中');
+    if (this.isRunning) throw new Error(`${this.siteName} 生图任务已在运行中`);
     this.isRunning = true;
     this.shouldStop = false;
     const runId = ++this.runId;
     const stopped = () => this.shouldStop || this.runId !== runId;
-    this.reservedFiles = new Set();
+    this.reservedFiles.clear();
     this.currentOutputDir = outputDir;
     this.currentGroupByDate = groupByDate;
     fs.mkdirSync(outputDir, { recursive: true });
@@ -310,13 +496,13 @@ class GptAutomationManager {
 
     if (accountPool.length === 0) {
       this.isRunning = false;
-      throw new Error('没有可用的 ChatGPT 账号（请先添加并登录免费 GPT 号）');
+      throw new Error(`没有可用的 ${this.siteName} 账号（请先在账号池里添加并登录）`);
     }
 
     this.pendingTasks = [...tasks];
     this.taskIndex = 0;
     const workerCount = Math.min(Math.max(1, Number(maxConcurrency) || 1), accountPool.length);
-    this.log('info', `启动 ${workerCount} 个并发 ChatGPT 窗口协同出图（按日期建文件夹：${groupByDate ? '开启' : '关闭'}）`);
+    this.log('info', `启动 ${workerCount} 个并发 ${this.siteName} 窗口协同出图（按日期建文件夹：${groupByDate ? '开启' : '关闭'}）`);
 
     const pickFreeAccount = (excludeIds = []) => {
       const found = accountPool.find((a) => !a.busy && !a.cooled && !excludeIds.includes(a.id));
@@ -338,7 +524,7 @@ class GptAutomationManager {
           this.activeContexts.delete(context);
           await context.close().catch(() => {});
         }
-        this.log('info', `[GPT通道${workerIdx + 1}] 启动账号 [${acc.name}]（${headless ? '后台静默' : '弹出窗口'}）...`);
+        this.log('info', `[${this.siteTag}通道${workerIdx + 1}] 启动账号 [${acc.name}]（${headless ? '后台静默' : '弹出窗口'}）...`);
         context = await this.launchPersistent(acc, headless);
         this.activeContexts.add(context);
         await this.applyCookiesIfNeeded(context, acc);
@@ -354,16 +540,10 @@ class GptAutomationManager {
           if (p === mainPage) return;
           p.close().catch(() => {});
           closedPopups += 1;
-          if (closedPopups === 1) this.log('info', `[GPT通道${workerIdx + 1}] 已自动关闭 ChatGPT 弹出的空白页（之后的不再提示）`);
+          if (closedPopups === 1) this.log('info', `[${this.siteTag}通道${workerIdx + 1}] 已自动关闭 ${this.siteName} 弹出的空白页（之后的不再提示）`);
         });
-        // 出图窗口一律最小化（静默模式和弹出窗口模式都一样），不挡着干活
-        try {
-          const cdp = await context.newCDPSession(page);
-          const { windowId } = await cdp.send('Browser.getWindowForTarget');
-          await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-          await cdp.detach().catch(() => {});
-        } catch {}
-        await page.goto(GPT_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+        await this.settleWindow(context, page);
+        await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
         await sleep(3000);
       };
 
@@ -376,7 +556,7 @@ class GptAutomationManager {
             await openGptPage(next);
             return true;
           } catch (openErr) {
-            this.log('error', `[GPT通道${workerIdx + 1}] 账号 [${next.name}] 启动失败: ${openErr.message}，继续尝试下一个...`);
+            this.log('error', `[${this.siteTag}通道${workerIdx + 1}] 账号 [${next.name}] 启动失败: ${openErr.message}，继续尝试下一个...`);
             next.cooled = true;
             next.busy = false;
             next = pickFreeAccount([next.id]);
@@ -391,7 +571,7 @@ class GptAutomationManager {
           await openGptPage(currentAccount);
           opened = true;
         } catch (openErr) {
-          this.log('error', `[GPT通道${workerIdx + 1}] 账号 [${currentAccount.name}] 启动失败: ${openErr.message}，尝试下一个...`);
+          this.log('error', `[${this.siteTag}通道${workerIdx + 1}] 账号 [${currentAccount.name}] 启动失败: ${openErr.message}，尝试下一个...`);
           currentAccount.cooled = true;
           currentAccount.busy = false;
           opened = await switchAccount(currentAccount.id);
@@ -407,9 +587,9 @@ class GptAutomationManager {
           const task = this.pendingTasks[i];
           inflightTask = task;
 
-          const targetFile = reserveUniqueFile(buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate), this.reservedFiles);
+          const targetFile = this.pickTargetFile(task);
           onTaskUpdate(task.id, 'running', currentAccount.name);
-          this.log('info', `[GPT ${i + 1}/${this.pendingTasks.length}] 开始生成: ${task.seq} (账号: ${currentAccount.name})`);
+          this.log('info', `[${this.siteTag} ${i + 1}/${this.pendingTasks.length}] 开始生成: ${task.seq} (账号: ${currentAccount.name})`);
 
           let done = false;
           let requeued = false;
@@ -419,164 +599,16 @@ class GptAutomationManager {
 
           while (!done && retries < 3 && !stopped()) {
             try {
-              // 强制新开一个全新空白对话框（绝不在旧对话里继续发词，防止串图/长一个样子）
-              await page.goto(`${GPT_URL}?new=${Date.now()}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
-              await sleep(2000);
+              const savedFile = (await this.generateOnce({ page, context, task, targetFile, account: currentAccount, stopped })) || targetFile;
 
-              if (page.url().includes('/c/')) {
-                const newChatBtn = page.locator('[data-testid="create-new-chat-button"], a[href="/"], button[aria-label*="新聊天"], button[aria-label*="New chat"]').first();
-                if (await newChatBtn.isVisible().catch(() => false)) {
-                  await newChatBtn.click().catch(() => {});
-                  await sleep(1500);
-                }
-              }
-
-              // 再次确认已离开旧对话 (/c/)，确保是全新空白聊天
-              if (page.url().includes('/c/')) {
-                await page.goto('https://chatgpt.com/', { waitUntil: 'networkidle', timeout: 45000 }).catch(() => {});
-                await sleep(1500);
-              }
-
-              // 检查是否未登录（Cookie 失效或未登）
-              const needLogin = await page.locator('button[data-testid="login-button"], a:has-text("登录"), button:has-text("登录"), button:has-text("Log in")').first().isVisible().catch(() => false);
-              const editor = page.locator('div[contenteditable="true"]').first();
-              if (needLogin && !(await editor.isVisible().catch(() => false))) {
-                throw new Error('GPT_NOT_LOGGED_IN');
-              }
-
-              await editor.waitFor({ state: 'visible', timeout: 25000 });
-              await sleep(1500);
-
-              const limitHit = await page.getByText(/You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|暂时无法创建图像|会有更多额度可用/i).first().isVisible().catch(() => false);
-              if (limitHit) throw new Error('GPT_LIMIT');
-
-              if (task.refImagePaths && task.refImagePaths.length > 0) {
-                await this.attachImages(page, task.refImagePaths);
-              }
-
-              const finalPrompt = task.prompt.startsWith('请生成') || task.prompt.startsWith('Generate')
-                ? task.prompt
-                : `请生成一张图片：${task.prompt}`;
-
-              for (let t = 0; t < 3; t++) {
-                await editor.click();
-                await sleep(300);
-                await page.keyboard.press('Control+A').catch(() => {});
-                await page.keyboard.press('Backspace').catch(() => {});
-                await page.keyboard.insertText(finalPrompt);
-                await sleep(600);
-                const curTxt = (await editor.innerText().catch(() => '')).trim();
-                if (curTxt.length > 5) break;
-              }
-
-              const sendBtn = page.locator('button[aria-label="发送"], button[data-testid="send-button"], button[aria-label*="Send"], button[aria-label*="发送"]').locator('visible=true').last();
-              await sendBtn.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
-              if ((await sendBtn.count().catch(() => 0)) > 0 && !(await sendBtn.isDisabled().catch(() => true))) {
-                await sendBtn.click();
-              } else {
-                await page.keyboard.press('Enter');
-              }
-
-              await page.waitForFunction(
-                () => location.pathname.includes('/c/') || !!document.querySelector('button[data-testid="stop-button"], button[aria-label*="停止"], button[aria-label*="Stop"]'),
-                { timeout: 20000 }
-              );
-              this.log('info', `[${currentAccount.name}] 已确认开始生成（${page.url()}），等待画图完成...`);
-
-              const waitStart = Date.now();
-              let saved = false;
-              const getReadyImgs = () => page.evaluate(() => {
-                return Array.from(document.querySelectorAll('img')).map((im, idx) => {
-                  const rect = im.getBoundingClientRect();
-                  const isGenAlt = /已生成图像|Generated image/i.test(im.alt || '');
-                  const isLarge = im.complete && im.naturalWidth >= 380 && im.naturalHeight >= 380 && rect.width >= 150 && rect.height >= 150;
-                  if ((isGenAlt && im.complete && im.naturalWidth >= 200) || isLarge) {
-                    return { idx, src: im.src, alt: im.alt, nw: im.naturalWidth, nh: im.naturalHeight };
-                  }
-                  return null;
-                }).filter(Boolean);
-              }).catch(() => []);
-
-              const initialImgs = await getReadyImgs();
-              const initialSrcSet = new Set(initialImgs.map((x) => x.src));
-
-              while (Date.now() - waitStart < 180000) {
-                if (stopped()) break;
-                await sleep(3000);
-
-                const hitLimit = await page.getByText(/You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|暂时无法创建图像|会有更多额度可用/i).first().isVisible().catch(() => false);
-                if (hitLimit) throw new Error('GPT_LIMIT');
-
-                const stopGeneratingVisible = await page.locator('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]').isVisible().catch(() => false);
-                if (stopGeneratingVisible) continue;
-
-                const nowImgs = await getReadyImgs();
-                const newImg = nowImgs.find((x) => !initialSrcSet.has(x.src)) || (nowImgs.length > initialImgs.length ? nowImgs[nowImgs.length - 1] : null);
-                if (!newImg) continue;
-
-                this.log('info', `[${currentAccount.name}] 检测到高清生成图 (${newImg.nw}x${newImg.nh})，正在保存...`);
-
-                // 方式 1：直接在页面内部 fetch(blob: 或 https:) 读取高清原图二进制
-                if (newImg.src) {
-                  const b64 = await page.evaluate(async (url) => {
-                    try {
-                      const res = await fetch(url, { credentials: 'include' });
-                      if (!res.ok) return null;
-                      const blob = await res.blob();
-                      return await new Promise((resolve) => {
-                        const reader = new FileReader();
-                        reader.onloadend = () => resolve(String(reader.result || '').split(',')[1] || null);
-                        reader.readAsDataURL(blob);
-                      });
-                    } catch {
-                      return null;
-                    }
-                  }, newImg.src).catch(() => null);
-
-                  if (b64) {
-                    fs.writeFileSync(targetFile, Buffer.from(b64, 'base64'));
-                    saved = true;
-                    break;
-                  }
-                }
-
-                // 方式 2：悬停或点开大图找下载按钮兜底
-                const targetImg = page.locator('img').nth(newImg.idx);
-                await targetImg.scrollIntoViewIfNeeded().catch(() => {});
-                await targetImg.hover({ force: true }).catch(() => {});
-                await sleep(600);
-                const dlBtn = page.locator('button[aria-label*="Download"], button[aria-label*="下载"], a[download]').locator('visible=true').last();
-                if (await dlBtn.isVisible().catch(() => false)) {
-                  try {
-                    const [download] = await Promise.all([
-                      page.waitForEvent('download', { timeout: 20000 }),
-                      dlBtn.click({ force: true })
-                    ]);
-                    await download.saveAs(targetFile);
-                    saved = true;
-                    break;
-                  } catch {}
-                }
-
-                // 方式 3：元素高清截图兜底
-                if (!saved) {
-                  await targetImg.screenshot({ path: targetFile }).catch(() => {});
-                  if (fs.existsSync(targetFile) && fs.statSync(targetFile).size > 5000) {
-                    saved = true;
-                    break;
-                  }
-                }
-              }
-
-              if (!saved) throw new Error('等待 ChatGPT 出图超时');
-
-              this.log('success', `[GPT完成] ${task.seq} -> ${targetFile}`);
-              onTaskUpdate(task.id, 'done', targetFile);
+              this.log('success', `[${this.siteTag}完成] ${task.seq} -> ${savedFile}`);
+              onTaskUpdate(task.id, 'done', savedFile);
               if (onAccountSuccess) onAccountSuccess(currentAccount.id);
-              if (onImageReady) onImageReady({ taskId: task.id, seq: task.seq, filePath: targetFile });
+              if (onImageReady) onImageReady({ taskId: task.id, seq: task.seq, filePath: savedFile });
               done = true;
               await sleep(1500);
             } catch (err) {
+              if (stopped()) break;
               if (err.message === 'GPT_LIMIT' || err.message === 'GPT_NOT_LOGGED_IN') {
                 const isNotLogged = err.message === 'GPT_NOT_LOGGED_IN';
                 lastFailCode = isNotLogged ? 'NOT_LOGGED_IN' : 'QUOTA_LIMIT';
@@ -584,8 +616,8 @@ class GptAutomationManager {
                   ? `账号 ${currentAccount.name} 未登录或 Cookie 已失效`
                   : `账号 ${currentAccount.name} 达到生图上限`;
                 this.log('warn', isNotLogged
-                  ? `ChatGPT 账号 [${currentAccount.name}] 未登录/Cookie失效，自动跳过并切换下一个账号...`
-                  : `ChatGPT 账号 [${currentAccount.name}] 额度已满，自动冷却 ${currentAccount.cooldownHours || 24}h 并切号...`);
+                  ? `${this.siteName} 账号 [${currentAccount.name}] 未登录/Cookie失效，自动跳过并切换下一个账号...`
+                  : `${this.siteName} 账号 [${currentAccount.name}] 额度已满，自动冷却 ${currentAccount.cooldownHours || 24}h 并切号...`);
                 currentAccount.cooled = true;
                 currentAccount.busy = false;
                 if (isNotLogged) {
@@ -599,18 +631,18 @@ class GptAutomationManager {
                     // 还有其他窗口在跑：把这条词放回队列交给它们，本窗口退出
                     this.pendingTasks.push(task);
                     requeued = true;
-                    this.log('warn', `[GPT通道${workerIdx + 1}] 无更多可用账号，任务 ${task.seq} 交给其他窗口，本窗口退出。`);
+                    this.log('warn', `[${this.siteTag}通道${workerIdx + 1}] 无更多可用账号，任务 ${task.seq} 交给其他窗口，本窗口退出。`);
                   } else {
-                    this.log('error', `无更多可用 ChatGPT 账号，任务 ${task.seq} 转入失败任务区。`);
+                    this.log('error', `无更多可用 ${this.siteName} 账号，任务 ${task.seq} 转入失败任务区。`);
                   }
                   break;
                 }
                 continue;
               }
-              retries += 1;
+              retries = err.noRetry ? 3 : retries + 1; // 已经用掉额度又没必要重来的，不再重试
               lastFailCode = err.message.includes('超时') ? 'TIMEOUT' : 'EXEC_ERROR';
               lastFailText = err.message;
-              this.log('warn', `[${currentAccount.name}] GPT 任务 ${task.seq} 异常 (${retries}/3): ${err.message}`);
+              this.log('warn', `[${currentAccount.name}] ${this.siteTag} 任务 ${task.seq} 异常 (${retries}/3): ${err.message}`);
               await sleep(2000);
             }
           }
@@ -618,13 +650,13 @@ class GptAutomationManager {
           if (!done && !requeued && !stopped()) {
             onTaskUpdate(task.id, 'failed', lastFailText);
             if (onTaskFailed) {
-              onTaskFailed({ task, reasonCode: lastFailCode, reasonText: lastFailText, accountId: currentAccount.id, accountName: currentAccount.name, engine: 'gpt' });
+              onTaskFailed({ task, reasonCode: lastFailCode, reasonText: lastFailText, accountId: currentAccount.id, accountName: currentAccount.name, engine: this.engine });
             }
           }
           inflightTask = null;
         }
       } catch (fatalErr) {
-        this.log('error', `[GPT通道${workerIdx + 1}] 意外中断: ${fatalErr && fatalErr.message}（其他窗口不受影响）`);
+        this.log('error', `[${this.siteTag}通道${workerIdx + 1}] 意外中断: ${fatalErr && fatalErr.message}（其他窗口不受影响）`);
         if (inflightTask && !stopped()) onTaskUpdate(inflightTask.id, 'failed', `窗口异常中断: ${fatalErr && fatalErr.message}`);
       } finally {
         aliveWorkers -= 1;
@@ -643,21 +675,21 @@ class GptAutomationManager {
       if (!stopped() && this.taskIndex < this.pendingTasks.length) {
         const left = this.pendingTasks.slice(this.taskIndex);
         this.taskIndex = this.pendingTasks.length;
-        this.log('error', `没有可用的 ChatGPT 账号了，剩余 ${left.length} 条未生成，已标为失败。`);
-        left.forEach((t) => onTaskUpdate(t.id, 'failed', '没有可用的 ChatGPT 账号'));
+        this.log('error', `没有可用的 ${this.siteName} 账号了，剩余 ${left.length} 条未生成，已标为失败。`);
+        left.forEach((t) => onTaskUpdate(t.id, 'failed', `没有可用的 ${this.siteName} 账号`));
       }
     } finally {
       if (this.runId === runId) {
         this.activeContexts.clear();
         this.isRunning = false;
-        this.onStateChange({ type: 'gpt-batch-finished' });
+        this.onStateChange({ type: `${this.engine}-batch-finished` });
       }
     }
   }
 
   async stopBatch() {
     this.shouldStop = true;
-    this.log('warn', '正在停止全部 ChatGPT 并发窗口...');
+    this.log('warn', `正在停止全部 ${this.siteName} 并发窗口...`);
     // 所有窗口同时关（以前是一个一个关，开 4 个窗口要多等好几秒）
     await Promise.all(Array.from(this.activeContexts).map((ctx) => Promise.race([ctx.close().catch(() => {}), sleep(3000)])));
     this.activeContexts.clear();
@@ -668,15 +700,15 @@ class GptAutomationManager {
     this.runId += 1;
     this.isRunning = false;
     // 不管后台原来是不是在跑，都通知界面复位（以前后台已结束时不发，界面会一直卡在「GPT 出图中」）
-    this.onStateChange({ type: 'gpt-batch-finished' });
-    this.log('success', '已停止 ChatGPT 出图');
+    this.onStateChange({ type: `${this.engine}-batch-finished` });
+    this.log('success', `已停止 ${this.siteName} 出图`);
   }
 
   /**
    * 静默一键检测 GPT 号池所有账号登录态是否有效
    */
   async checkPool(accounts) {
-    this.log('info', `开始检测 ChatGPT 号池（共 ${accounts.length} 个账号）...`);
+    this.log('info', `开始检测 ${this.siteName} 号池（共 ${accounts.length} 个账号）...`);
     const results = [];
     for (const acc of accounts) {
       let context = null;
@@ -684,16 +716,15 @@ class GptAutomationManager {
         context = await this.launchPersistent(acc, true);
         await this.applyCookiesIfNeeded(context, acc);
         const page = context.pages()[0] || (await context.newPage());
-        await page.goto(GPT_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
         await sleep(3500);
 
-        const needLogin = await page.locator('button[data-testid="login-button"], a:has-text("登录"), button:has-text("登录"), button:has-text("Log in")').first().isVisible().catch(() => false);
-        const hasEditor = await page.locator('div[contenteditable="true"]').first().isVisible().catch(() => false);
+        const login = await this.readLoginState(page);
 
-        if (needLogin && !hasEditor) {
+        if (login === 'invalid') {
           this.log('warn', `[检测] ${acc.name} -> ❌ Cookie失效 / 未登录`);
           results.push({ id: acc.id, status: 'invalid' });
-        } else if (hasEditor) {
+        } else if (login === 'ok') {
           this.log('success', `[检测] ${acc.name} -> ✅ 登录有效`);
           results.push({ id: acc.id, status: 'ok' });
         } else {
@@ -707,11 +738,13 @@ class GptAutomationManager {
         if (context) await context.close().catch(() => {});
       }
     }
-    this.log('info', 'ChatGPT 号池检测完成！');
+    this.log('info', `${this.siteName} 号池检测完成！`);
     return results;
   }
 }
 
 module.exports = {
-  GptAutomationManager
+  GptAutomationManager,
+  reserveUniqueFile,
+  sleep
 };

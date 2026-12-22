@@ -2119,7 +2119,7 @@ input[type="checkbox"]#rename-keep-orig:checked::after {
 }
 
 /* ================= HubFlow 风格柔和层（2026-12-21）：整页渐变 · 半透明卡片 · 大圆角 · 柔和阴影 ================= */
-:root { --bg-2: var(--bg); --flow-c: #3b82f6; --gpt-c: #10a37f; --r-card: 18px; --r-ctl: 12px; }
+:root { --bg-2: var(--bg); --flow-c: #3b82f6; --gpt-c: #10a37f; --gemini-c: #8b5cf6; --r-card: 18px; --r-ctl: 12px; }
 body, .app-shell { background: linear-gradient(160deg, var(--bg) 0%, var(--bg-2) 100%) fixed; }
 .custom-titlebar, .sidebar { background: transparent; }
 .sidebar { border-right: 1px solid color-mix(in srgb, var(--text) 8%, transparent); }
@@ -2165,10 +2165,13 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 .pool-tab .pool-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
 .pool-tab[data-pool="flow"] .pool-dot { background: var(--flow-c); }
 .pool-tab[data-pool="gpt"] .pool-dot { background: var(--gpt-c); }
+.pool-tab[data-pool="gemini"] .pool-dot { background: var(--gemini-c); }
 .pool-tab[data-pool="flow"].active { background: color-mix(in srgb, var(--flow-c) 20%, transparent); color: var(--flow-c); border-color: var(--flow-c); }
 .pool-tab[data-pool="gpt"].active { background: color-mix(in srgb, var(--gpt-c) 20%, transparent); color: var(--gpt-c); border-color: var(--gpt-c); }
+.pool-tab[data-pool="gemini"].active { background: color-mix(in srgb, var(--gemini-c) 20%, transparent); color: var(--gemini-c); border-color: var(--gemini-c); }
 .pool-panel { --pool-c: var(--flow-c); }
 .pool-panel.pool-gpt { --pool-c: var(--gpt-c); }
+.pool-panel.pool-gemini { --pool-c: var(--gemini-c); }
 .pool-panel .add-account-form { border-left: 4px solid var(--pool-c); background: color-mix(in srgb, var(--pool-c) 8%, color-mix(in srgb, var(--panel) 72%, transparent)); }
 .pool-panel .accounts-list-box { border-left: 4px solid var(--pool-c); border-radius: var(--r-card); }
 .pool-panel .btn.primary, .pool-panel .btn.pool-import {
@@ -2180,6 +2183,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
   font-size: 10.5px; font-weight: 800; letter-spacing: .5px; color: #fff; background: var(--pool-c); vertical-align: 1px;
 }
 .pool-panel.pool-gpt .acc-row-name::before { content: 'GPT'; }
+.pool-panel.pool-gemini .acc-row-name::before { content: 'GEMINI'; }
 #flow-cookie-modal .modal-card { border-top: 4px solid var(--flow-c); }
 /* 深色版简约猫爪：在选择器里垫浅色底，方便看清 */
 .icon-picker-row img[data-icon="cat-paw-minimal-dark.png"] { background: #eef1f6; }
@@ -2356,3 +2360,19 @@ body { background: linear-gradient(160deg, var(--bg) 0%, var(--bg-2) 100%) fixed
 
 /* 圣诞主题色块：绿红双拼外加一圈香槟金 */
 .preset-dot-xmas { box-shadow: 0 0 0 1.5px #d6ad5c, 0 0 6px rgba(214, 173, 92, 0.45); }
+
+/* ================= 下拉框：弹出的选项列表跟着主题走（默认是系统的白底蓝条） ================= */
+select, select::picker(select) { appearance: base-select; }
+select { align-items: center; justify-content: space-between; gap: 6px; white-space: nowrap; }
+select::picker-icon { content: ''; flex-shrink: 0; width: 7px; height: 7px; margin: -4px 3px 0 0; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+select:open::picker-icon { margin-top: 4px; transform: rotate(225deg); }
+select::picker(select) {
+  margin: 4px 0; padding: 5px; border-radius: var(--r-ctl);
+  color: var(--text); border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
+  background: linear-gradient(var(--panel), var(--panel)), var(--bg); /* 面板色可能半透明，垫一层底色保证看得清 */
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .35);
+}
+select option { padding: 7px 10px; border-radius: 8px; font-size: 13px; color: var(--text); background: transparent; cursor: pointer; }
+select option::checkmark { display: none; }
+select option:is(:hover, :focus-visible):is(option) { background: color-mix(in srgb, var(--primary) 32%, transparent); outline: none; }
+select option:checked { font-weight: 700; background: color-mix(in srgb, var(--primary) 20%, transparent); box-shadow: inset 3px 0 0 var(--primary); }

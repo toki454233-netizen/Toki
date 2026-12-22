@@ -4,16 +4,16 @@
 
 <h1 align="center">Toki</h1>
 
-<p align="center">Google Flow / ChatGPT 多账号批量出图的桌面工具（Windows / Mac）</p>
+<p align="center">Google Flow / Gemini / ChatGPT 多账号批量出图的桌面工具（Windows / Mac）</p>
 
 ---
 
-Toki 会打开你电脑上的 Chrome，用你自己登录的账号，在 Google Flow 和 ChatGPT 上自动批量出图，并把图片按编号保存到本地。
+Toki 会打开你电脑上的 Chrome，用你自己登录的账号，在 Google Flow、Gemini 和 ChatGPT 上自动批量出图，并把图片按编号保存到本地。
 
 ## 功能
 
 - **批量出图**：一次导入几十、几百条提示词，自动排队，用多个账号轮流出图。
-- **两个平台**：Google Flow（优先下载 2K）和 ChatGPT 生图。
+- **三个平台**：Google Flow（优先下载 2K）、Gemini（1K）和 ChatGPT 生图。
 - **表格导入**：支持本地 Excel，也支持公开的谷歌表格链接。表格里有多列提示词时，可以选择用哪几列。
 - **账号池**：每个账号使用独立的 Chrome 资料目录，登录一次以后都能用；会自动跳过不可用的账号。
 - **断点续跑**：已完成的任务会自动跳过，「全重跑」才会重新出图。
@@ -25,7 +25,7 @@ Toki 会打开你电脑上的 Chrome，用你自己登录的账号，在 Google 
 
 - Windows 10 / 11（64 位），或 macOS（Apple 芯片 / Intel 芯片）
 - 已安装 Google Chrome
-- 自己的 Google Flow / ChatGPT 账号
+- 自己的 Google Flow / Gemini / ChatGPT 账号
 
 ## 安装
 
@@ -76,6 +76,7 @@ src/
   renderer/            界面（HTML / CSS / JS）
   services/
     flowRunner.js      Google Flow 自动化
+    geminiRunner.js    Gemini 自动化
     gptRunner.js       ChatGPT 自动化
     excelReader.js     Excel 读取
     sheetsService.js   谷歌表格读取

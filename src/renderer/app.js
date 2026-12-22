@@ -11,6 +11,8 @@ const state = {
   gptRefPaths: [],
   gptTasks: [],
   gptRunning: false,
+  geminiRunning: false,
+  liveFlowTasks: new Map(), // 批量 Flow 页：任务 id → 正在哪个队列里（flow / gemini）
   failedItems: [],
   isRunning: false
 };
@@ -132,6 +134,10 @@ function updateSidebarStats() {
   const gptAccounts = state.config?.gptAccounts || [];
   const gptAvail = gptAccounts.filter((a) => !a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now).length;
   document.getElementById('sidebar-gpt-count').textContent = `${gptAvail} / ${gptAccounts.length}`;
+
+  const geminiAccounts = state.config?.geminiAccounts || [];
+  const geminiAvail = geminiAccounts.filter((a) => !a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now).length;
+  document.getElementById('sidebar-gemini-count').textContent = `${geminiAvail} / ${geminiAccounts.length}`;
 }
 
 function renderSettings() {
@@ -147,6 +153,9 @@ function renderSettings() {
   if (unusualEl) unusualEl.value = c.flowUnusualCooldownHours || 1;
   document.getElementById('flow-concurrency').value = c.flowConcurrency || 2;
   document.getElementById('gpt-concurrency').value = c.gptConcurrency || 4;
+  document.getElementById('gemini-concurrency').value = c.geminiConcurrency || 2;
+  document.getElementById('ws-engine').value = flowPageEngine();
+  syncFlowPageButtons();
   syncUpscaleControls();
   refreshUpscaleHint();
   refreshMcpCard();
@@ -715,7 +724,8 @@ async function init() {
   applyTheme(state.config.theme || THEME_PRESETS[DEFAULT_THEME_KEY]);
   renderSettings();
   renderAccounts();
-  renderGptAccounts();
+  renderWebPool('gpt');
+  renderWebPool('gemini');
   const saved = Array.isArray(state.config.savedGptTasks) ? state.config.savedGptTasks : [];
   state.gptTasks = saved
     .filter((t) => t && t.status !== 'done')
@@ -856,13 +866,79 @@ workspacePanel.addEventListener('drop', async (e) => {
   }
 });
 
-async function runBuiltinGroups(groupsList, onlyUndone = false, appendIfRunning = false, forceRerunDone = false) {
+// 批量 Flow 页：用 Flow 还是 Gemini 出图
+const flowPageEngine = () => (state.config && state.config.flowEngine === 'gemini' ? 'gemini' : 'flow');
+const isFlowEngineRunning = (engine) => Boolean(engine === 'gemini' ? state.geminiRunning : state.isRunning);
+
+function syncFlowPageButtons() {
+  const running = isFlowEngineRunning(flowPageEngine());
+  document.getElementById('btn-start-batch').classList.toggle('hidden', running);
+  document.getElementById('btn-append-batch').classList.toggle('hidden', !running);
+  document.getElementById('btn-stop-batch').classList.toggle('hidden', !state.isRunning && !state.geminiRunning);
+}
+
+function setFlowEngineRunning(engine, running) {
+  if (engine === 'gemini') state.geminiRunning = running;
+  else state.isRunning = running;
+  syncFlowPageButtons();
+  updateTitlebarStatus();
+}
+
+// 这条已经在另一个队列里排队或正在出，再交一次就会出两遍
+function isQueuedElsewhere(item, engine) {
+  if (!['pending', 'running'].includes(item.status)) return false;
+  const live = state.liveFlowTasks.get(String(item.id));
+  return Boolean(live) && (live !== engine || engine === 'gemini');
+}
+
+/** 把任务交给选中的账号池：正在跑就追加，没在跑就开始 */
+async function sendFlowPageTasks(engine, tasks) {
+  const count = Math.max(1, Math.min(4, Number(document.getElementById('ws-flow-count')?.value || state.config?.flowOutputCount) || 1));
+  const list = engine === 'gemini' ? tasks.map((t) => ({ ...t, outputCount: count })) : tasks;
+  const running = isFlowEngineRunning(engine);
+  list.forEach((t) => state.liveFlowTasks.set(String(t.id), engine));
+  if (running) {
+    if (engine === 'gemini') await window.flowAPI.imagePool('gemini', 'append-batch', { tasks: list });
+    else await window.flowAPI.appendBatch({ tasks: list });
+    showToast(`已无缝追加 ${list.length} 条任务到 ${engine === 'gemini' ? 'Gemini' : 'Flow'} 队列！`);
+    return;
+  }
+  setFlowEngineRunning(engine, true);
+  try {
+    if (engine === 'gemini') await window.flowAPI.imagePool('gemini', 'start-batch', { tasks: list });
+    else await window.flowAPI.startBatch({ tasks: list, flowOutputCount: count });
+  } catch (err) {
+    finishFlowEngine(engine);
+    showToast(`开始出图失败：${err.message}`, true);
+  }
+}
+
+function finishFlowEngine(engine) {
+  resetStuckRunning(engine); // 要在清空记录之前，靠它分清哪些格子是谁的
+  for (const [id, e] of state.liveFlowTasks) if (e === engine) state.liveFlowTasks.delete(id);
+  const stopBtn = document.getElementById('btn-stop-batch');
+  stopBtn.disabled = false;
+  stopBtn.textContent = '⏹ 停止运行';
+  setFlowEngineRunning(engine, false);
+}
+
+document.getElementById('ws-engine').addEventListener('change', async (e) => {
+  const res = await window.flowAPI.saveConfig({ flowEngine: e.target.value });
+  state.config = res.config;
+  syncFlowPageButtons();
+  if (flowPageEngine() === 'gemini' && (state.config.geminiAccounts || []).length === 0) showToast('还没有 Gemini 账号，先去「账号池 → Gemini」添加并登录');
+  else showToast(`批量出图改用 ${flowPageEngine() === 'gemini' ? 'Gemini' : 'Flow'}（已经在跑的不受影响）`);
+});
+
+async function runBuiltinGroups(groupsList, onlyUndone = false, appendIfRunning = false, forceRerunDone = false, engine = flowPageEngine()) {
   const tasks = [];
+  let queued = 0;
   for (const g of groupsList) {
     g.refError = '';
     const refs = Array.isArray(g.refImagePaths) ? g.refImagePaths : [];
     const targetItems = (g.items || []).filter((it) => {
       if (!it.prompt || !it.prompt.trim() || it.selected === false) return false;
+      if (isQueuedElsewhere(it, engine)) { queued += 1; return false; }
       if (forceRerunDone) return true;
       return it.status !== 'done';
     });
@@ -880,6 +956,10 @@ async function runBuiltinGroups(groupsList, onlyUndone = false, appendIfRunning 
       });
     }
   }
+  if (tasks.length === 0 && queued > 0) {
+    showToast('这些词已经在排队或正在出图，不重复添加');
+    return;
+  }
   if (tasks.length === 0) {
     showToast(forceRerunDone ? '选中的工作组里还没有可运行的提示词！' : '所选词条已全部出图完成（如需重画请点「↻ 全重跑」）', true);
     return;
@@ -887,21 +967,7 @@ async function runBuiltinGroups(groupsList, onlyUndone = false, appendIfRunning 
   schedulePersistBuiltinGroups();
   renderGroups();
 
-  if (state.isRunning || appendIfRunning) {
-    if (state.isRunning) {
-      await window.flowAPI.appendBatch({ tasks });
-      showToast(`已无缝追加 ${tasks.length} 条任务到当前运行队列！`);
-      return;
-    }
-  }
-  schedulePersistBuiltinGroups();
-  renderGroups();
-  state.isRunning = true; updateTitlebarStatus();
-  document.getElementById('btn-start-batch').classList.add('hidden');
-  document.getElementById('btn-append-batch').classList.remove('hidden');
-  document.getElementById('btn-stop-batch').classList.remove('hidden');
-  const wsCount1 = Math.max(1, Math.min(4, Number(document.getElementById('ws-flow-count')?.value || state.config?.flowOutputCount) || 1));
-  await window.flowAPI.startBatch({ tasks, flowOutputCount: wsCount1 });
+  await sendFlowPageTasks(engine, tasks);
 }
 
 // 同步表格
@@ -939,12 +1005,13 @@ document.getElementById('btn-start-batch').addEventListener('click', async () =>
     return;
   }
 
+  const engine = flowPageEngine();
   const tasks = [];
   for (const g of selectedBuiltin) {
     g.refError = '';
     const refs = Array.isArray(g.refImagePaths) ? g.refImagePaths : [];
     for (const it of g.items || []) {
-      if (!it.prompt || !it.prompt.trim() || it.selected === false || it.status === 'done') continue;
+      if (!it.prompt || !it.prompt.trim() || it.selected === false || it.status === 'done' || isQueuedElsewhere(it, engine)) continue;
       it.status = 'pending';
       it.errorMsg = '';
       tasks.push({
@@ -981,12 +1048,7 @@ document.getElementById('btn-start-batch').addEventListener('click', async () =>
 
   schedulePersistBuiltinGroups();
   renderGroups();
-  state.isRunning = true; updateTitlebarStatus();
-  document.getElementById('btn-start-batch').classList.add('hidden');
-  document.getElementById('btn-append-batch').classList.remove('hidden');
-  document.getElementById('btn-stop-batch').classList.remove('hidden');
-  const wsCount2 = Math.max(1, Math.min(4, Number(document.getElementById('ws-flow-count')?.value || state.config?.flowOutputCount) || 1));
-  await window.flowAPI.startBatch({ tasks, flowOutputCount: wsCount2 });
+  await sendFlowPageTasks(engine, tasks);
 });
 
 document.getElementById('btn-append-batch').addEventListener('click', async () => {
@@ -998,8 +1060,17 @@ document.getElementById('btn-stop-batch').addEventListener('click', async () => 
   const stopBtn = document.getElementById('btn-stop-batch');
   stopBtn.disabled = true;
   stopBtn.textContent = '正在停止...';
-  await window.flowAPI.stopBatch();
+  await stopFlowEngines(['flow', 'gemini'].filter(isFlowEngineRunning));
 });
+
+async function stopFlowEngines(engines) {
+  try {
+    await Promise.all(engines.map((e) => (e === 'gemini' ? window.flowAPI.imagePool('gemini', 'stop-batch') : window.flowAPI.stopBatch())));
+  } catch (err) {
+    showToast(`停止时出错：${err.message}`, true);
+    engines.forEach(finishFlowEngine);
+  }
+}
 
 document.getElementById('btn-open-output').addEventListener('click', () => {
   window.flowAPI.openPath(state.config.outputDir);
@@ -1183,18 +1254,21 @@ function resetStuckRunning(engine) {
   let changedLv = false;
   let changedGpt = false;
   const isGptId = (id) => String(id || '').startsWith('lv_hero_');
-  if (engine === 'flow') {
+  const isMine = (id) => (state.liveFlowTasks.get(String(id)) === 'gemini') === (engine === 'gemini');
+  if (engine === 'flow' || engine === 'gemini') {
     for (const g of state.builtinGroups || []) {
       for (const it of g.items || []) {
-        if (it.status === 'running') { it.status = 'pending'; changedGroups = true; }
+        if (it.status === 'running' && isMine(it.id)) { it.status = 'pending'; changedGroups = true; }
       }
     }
     document.querySelectorAll('.task-status.st-running').forEach((el) => {
+      const row = el.closest('[id^="task-row-"]');
+      if (!isMine(row ? row.id.slice('task-row-'.length) : '')) return;
       el.textContent = '待生成';
       el.className = 'task-status st-pending';
     });
   }
-  for (const batch of state.lvBatches || []) {
+  for (const batch of engine === 'gemini' ? [] : state.lvBatches || []) {
     for (const shot of batch.shots || []) {
       if (shot.status !== 'running') continue;
       if ((engine === 'gpt') === isGptId(shot.id)) { shot.status = 'pending'; changedLv = true; }
@@ -1216,19 +1290,12 @@ function resetStuckRunning(engine) {
 
 window.flowAPI.onStateChange((ev) => {
   if (ev.type === 'batch-finished') {
-    state.isRunning = false;
-    resetStuckRunning('flow');
-    const stopBtn = document.getElementById('btn-stop-batch');
-    stopBtn.disabled = false;
-    stopBtn.textContent = '⏹ 停止运行';
-    stopBtn.classList.add('hidden');
-    document.getElementById('btn-append-batch').classList.add('hidden');
-    document.getElementById('btn-start-batch').classList.remove('hidden');
-
+    finishFlowEngine('flow');
     document.getElementById('btn-lv-stop-flow').classList.add('hidden');
     document.getElementById('btn-lv-run-flow').classList.remove('hidden');
-    updateTitlebarStatus();
   }
+  if (ev.type === 'gemini-batch-finished') finishFlowEngine('gemini');
+  if (ev.type === 'gemini-login-state') showToast(ev.ok ? 'Gemini 登录成功，可以关掉登录窗口了' : '还没登录上，请在打开的窗口里用谷歌账号登录一次', !ev.ok);
   if (ev.type === 'gpt-batch-finished') {
     state.gptRunning = false;
     resetStuckRunning('gpt');
@@ -1240,9 +1307,13 @@ window.flowAPI.onStateChange((ev) => {
   }
 });
 
-window.flowAPI.onGptAccountsUpdated((gptAccounts) => {
-  state.config.gptAccounts = gptAccounts;
-  renderGptAccounts();
+window.flowAPI.onGptAccountsUpdated((list) => {
+  state.config.gptAccounts = list;
+  renderWebPool('gpt');
+});
+window.flowAPI.onGeminiAccountsUpdated((list) => {
+  state.config.geminiAccounts = list;
+  renderWebPool('gemini');
 });
 
 window.flowAPI.onGptImageReady(({ taskId, seq, filePath }) => {
@@ -1387,7 +1458,12 @@ function parsePastedPrompts(rawText) {
   return results;
 }
 
-// ---------------- ChatGPT 账号池渲染与操作 ----------------
+// ---------------- ChatGPT / Gemini 账号池渲染与操作 ----------------
+const WEB_POOLS = {
+  gpt: { key: 'gptAccounts', label: 'ChatGPT', short: 'GPT', prefix: '免费', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, empty: '暂无 ChatGPT 账号，可上方手动添加或点击右上角「导入 GPT 号池 (.tsv/.txt)」。' },
+  gemini: { key: 'geminiAccounts', label: 'Gemini', short: 'Gemini', prefix: 'Gemini', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, empty: '暂无 Gemini 账号。点上方「+ 添加」，再点账号右边的「登录」，用谷歌账号登录一次就会记住。' }
+};
+
 document.querySelectorAll('.pool-tab').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.pool-tab').forEach((b) => b.classList.remove('active'));
@@ -1395,18 +1471,20 @@ document.querySelectorAll('.pool-tab').forEach((btn) => {
     const target = btn.dataset.pool;
     document.getElementById('pool-panel-flow').classList.toggle('hidden', target !== 'flow');
     document.getElementById('pool-panel-gpt').classList.toggle('hidden', target !== 'gpt');
+    document.getElementById('pool-panel-gemini').classList.toggle('hidden', target !== 'gemini');
   });
 });
 
-function renderGptAccounts() {
-  const container = document.getElementById('gpt-accounts-container');
-  const accounts = state.config?.gptAccounts || [];
-  const countBadge = document.getElementById('pool-tab-gpt-count');
+function renderWebPool(engine) {
+  const pool = WEB_POOLS[engine];
+  const container = document.getElementById(`${engine}-accounts-container`);
+  const accounts = state.config?.[pool.key] || [];
+  const countBadge = document.getElementById(`pool-tab-${engine}-count`);
   if (countBadge) countBadge.textContent = accounts.length;
   updateSidebarStats();
 
   if (accounts.length === 0) {
-    container.innerHTML = '<div class="empty-box" style="border:none;">暂无 ChatGPT 账号，可上方手动添加或点击右上角「导入 GPT 号池 (.tsv/.txt)」。</div>';
+    container.innerHTML = `<div class="empty-box" style="border:none;">${pool.empty}</div>`;
     return;
   }
 
@@ -1431,29 +1509,29 @@ function renderGptAccounts() {
 
     row.querySelector('[data-act="login"]').addEventListener('click', async () => {
       try {
-        const res = await window.flowAPI.openGptLoginWindow(acc.id);
-        state.config.gptAccounts = res.gptAccounts;
-        renderGptAccounts();
+        const res = await window.flowAPI.imagePool(engine, 'open-login', acc.id);
+        state.config[pool.key] = res[pool.key];
+        renderWebPool(engine);
       } catch (err) {
-        showToast(`打开 GPT 登录窗口失败：${err.message}`, true);
+        showToast(`打开 ${pool.short} 登录窗口失败：${err.message}`, true);
       }
     });
 
     row.querySelector('[data-act="edit"]').addEventListener('click', () => {
-      openEditAccountModal('gpt', acc);
+      openEditAccountModal(engine, acc);
     });
 
     const resetBtn = row.querySelector('[data-act="reset"]');
     if (resetBtn) {
       resetBtn.addEventListener('click', async () => {
-        state.config.gptAccounts = await window.flowAPI.clearGptCooldown(acc.id);
-        renderGptAccounts();
+        state.config[pool.key] = await window.flowAPI.imagePool(engine, 'clear-cooldown', acc.id);
+        renderWebPool(engine);
       });
     }
 
     row.querySelector('[data-act="del"]').addEventListener('click', async () => {
-      state.config.gptAccounts = await window.flowAPI.deleteGptAccount(acc.id);
-      renderGptAccounts();
+      state.config[pool.key] = await window.flowAPI.imagePool(engine, 'delete-account', acc.id);
+      renderWebPool(engine);
     });
 
     container.appendChild(row);
@@ -1462,9 +1540,17 @@ function renderGptAccounts() {
 
 let editingAccountTarget = null;
 
+// 谷歌登录必需的 Cookie；有些导出工具会漏掉不带 Secure 的那几个，贴进来也登录不了
+function missingGoogleCookies(cookiesJson) {
+  const data = JSON.parse(cookiesJson);
+  const names = new Set((Array.isArray(data) ? data : []).filter((c) => c && c.value && /(^|\.)google\.com$/.test(String(c.domain || ''))).map((c) => c.name));
+  return ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID'].filter((n) => !names.has(n));
+}
+const googleCookieError = (missing) => `这份 Cookie 缺少 ${missing.join('、')}，登录不了 Gemini。建议 Cookie 留空，点「登录」用谷歌账号登录一次`;
+
 function openEditAccountModal(poolType, acc) {
   editingAccountTarget = { poolType, id: acc.id };
-  document.getElementById('edit-acc-title').textContent = `修改 ${poolType === 'gpt' ? 'ChatGPT' : 'Flow'} 账号：${acc.name}`;
+  document.getElementById('edit-acc-title').textContent = `修改 ${WEB_POOLS[poolType] ? WEB_POOLS[poolType].label : 'Flow'} 账号：${acc.name}`;
   document.getElementById('edit-acc-name').value = acc.name;
   document.getElementById('edit-acc-cooldown').value = acc.cooldownHours || 24;
   document.getElementById('edit-acc-cookie').value = '';
@@ -1491,10 +1577,15 @@ document.getElementById('btn-save-edit-acc').addEventListener('click', async () 
     }
   }
 
+  if (cookiesJson && editingAccountTarget.poolType === 'gemini') {
+    const missing = missingGoogleCookies(cookiesJson);
+    if (missing.length) return showToast(googleCookieError(missing), true);
+  }
   const payload = { id: editingAccountTarget.id, name, cooldownHours, cookiesJson };
-  if (editingAccountTarget.poolType === 'gpt') {
-    state.config.gptAccounts = await window.flowAPI.updateGptAccount(payload);
-    renderGptAccounts();
+  const webPool = WEB_POOLS[editingAccountTarget.poolType];
+  if (webPool) {
+    state.config[webPool.key] = await window.flowAPI.imagePool(editingAccountTarget.poolType, 'update-account', payload);
+    renderWebPool(editingAccountTarget.poolType);
   } else {
     state.config.accounts = await window.flowAPI.updateAccount(payload);
     renderAccounts();
@@ -1503,25 +1594,72 @@ document.getElementById('btn-save-edit-acc').addEventListener('click', async () 
   showToast('账号信息已更新！');
 });
 
-document.getElementById('btn-check-gpt-pool').addEventListener('click', async () => {
-  const btn = document.getElementById('btn-check-gpt-pool');
-  btn.disabled = true;
-  btn.textContent = '检测中...';
-  try {
-    state.config.gptAccounts = await window.flowAPI.checkGptPool();
-    renderGptAccounts();
-    showToast('ChatGPT 号池检测完成！');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '检测状态';
-  }
-});
+for (const [engine, pool] of Object.entries(WEB_POOLS)) {
+  const $ = (id) => document.getElementById(id);
 
-document.getElementById('btn-clear-gpt-pool').addEventListener('click', async () => {
-  state.config.gptAccounts = await window.flowAPI.clearGptPool();
-  renderGptAccounts();
-  showToast('已清空 ChatGPT 号池');
-});
+  $(`btn-check-${engine}-pool`).addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '检测中...';
+    try {
+      state.config[pool.key] = await window.flowAPI.imagePool(engine, 'check-pool');
+      renderWebPool(engine);
+      showToast(`${pool.label} 号池检测完成！`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '检测状态';
+    }
+  });
+
+  $(`btn-clear-${engine}-pool`).addEventListener('click', async () => {
+    state.config[pool.key] = await window.flowAPI.imagePool(engine, 'clear-pool');
+    renderWebPool(engine);
+    showToast(`已清空 ${pool.label} 号池`);
+  });
+
+  $(`btn-add-${engine}-account`).addEventListener('click', async () => {
+    const nameInput = $(`${engine}-acc-name`);
+    const name = nameInput.value.trim() || getNextAutoName(state.config?.[pool.key], pool.prefix);
+    const rawCookie = $(`${engine}-acc-cookie`).value.trim();
+    const cooldownHours = Number($(`${engine}-acc-cooldown`).value) || 24;
+    let cookiesJson = '';
+    if (rawCookie) {
+      try {
+        cookiesJson = JSON.stringify(JSON.parse(rawCookie));
+      } catch {
+        showToast('Cookie JSON 格式不正确，请检查是否完整复制！', true);
+        return;
+      }
+    }
+    if (cookiesJson && engine === 'gemini') {
+      const missing = missingGoogleCookies(cookiesJson);
+      if (missing.length) return showToast(googleCookieError(missing), true);
+    }
+    state.config[pool.key] = await window.flowAPI.imagePool(engine, 'add-account', { name, cookiesJson, cooldownHours });
+    nameInput.value = '';
+    nameInput.placeholder = `留空自动命名为：${getNextAutoName(state.config[pool.key], pool.prefix)}`;
+    $(`${engine}-acc-cookie`).value = '';
+    renderWebPool(engine);
+    showToast(`已添加 ${pool.short} 账号：${name}`);
+  });
+
+  $(`btn-import-${engine}-tsv`).addEventListener('click', async () => {
+    const res = await window.flowAPI.imagePool(engine, 'import-tsv');
+    state.config[pool.key] = res[pool.key];
+    renderWebPool(engine);
+    if (res.imported > 0) {
+      alert(`成功导入 ${res.imported} 个 ${pool.label} 账号！`);
+    }
+  });
+
+  $(`${engine}-concurrency`).addEventListener('change', async (e) => {
+    const val = Math.max(1, Math.min(12, Number(e.target.value) || pool.defaultConcurrency));
+    e.target.value = val;
+    const res = await window.flowAPI.saveConfig({ [pool.concurrencyKey]: val });
+    state.config = res.config;
+    showToast(`${pool.short} 并发窗口数已保存为：${val}`);
+  });
+}
 
 document.getElementById('btn-check-flow-pool').addEventListener('click', async () => {
   const btn = document.getElementById('btn-check-flow-pool');
@@ -1541,37 +1679,6 @@ document.getElementById('btn-clear-flow-pool').addEventListener('click', async (
   state.config.accounts = await window.flowAPI.clearFlowPool();
   renderAccounts();
   showToast('已清空 Flow 号池');
-});
-
-document.getElementById('btn-add-gpt-account').addEventListener('click', async () => {
-  const nameInput = document.getElementById('gpt-acc-name');
-  const name = nameInput.value.trim() || getNextAutoName(state.config?.gptAccounts, '免费');
-  const rawCookie = document.getElementById('gpt-acc-cookie').value.trim();
-  const cooldownHours = Number(document.getElementById('gpt-acc-cooldown').value) || 24;
-  let cookiesJson = '';
-  if (rawCookie) {
-    try {
-      cookiesJson = JSON.stringify(JSON.parse(rawCookie));
-    } catch {
-      showToast('Cookie JSON 格式不正确，请检查是否完整复制！', true);
-      return;
-    }
-  }
-  state.config.gptAccounts = await window.flowAPI.addGptAccount({ name, cookiesJson, cooldownHours });
-  nameInput.value = '';
-  nameInput.placeholder = `留空自动命名为：${getNextAutoName(state.config.gptAccounts, '免费')}`;
-  document.getElementById('gpt-acc-cookie').value = '';
-  renderGptAccounts();
-  showToast(`已添加 GPT 账号：${name}`);
-});
-
-document.getElementById('btn-import-gpt-tsv').addEventListener('click', async () => {
-  const res = await window.flowAPI.importGptTsv();
-  state.config.gptAccounts = res.gptAccounts;
-  renderGptAccounts();
-  if (res.imported > 0) {
-    alert(`成功导入 ${res.imported} 个 ChatGPT 账号！`);
-  }
 });
 
 // ---------------- 长口播多批次流水线逻辑 ----------------
@@ -3914,11 +4021,13 @@ async function mcpFlowGenerate({ prompts, refImages, folder }) {
   state.selectedGroupIds.add(g.id);
   schedulePersistBuiltinGroups();
   renderGroups();
-  runBuiltinGroups([g], false, true).catch((e) => showToast(`AI 软件发起的 Flow 出图失败：${e.message}`, true));
+  const engine = flowPageEngine(); // 跟着页面顶部「用 Flow / 用 Gemini」的选择走
+  const engineName = engine === 'gemini' ? 'Gemini' : 'Flow';
+  runBuiltinGroups([g], false, true, false, engine).catch((e) => showToast(`AI 软件发起的 ${engineName} 出图失败：${e.message}`, true));
   const jobId = `flow_${ts}`;
-  state.mcpJobs.set(jobId, { type: 'flow', groupId: g.id, taskIds: g.items.map((t) => t.id) });
-  showToast(`AI 软件新建了工作组「${groupFolderLabel(g)}」，共 ${g.items.length} 条`);
-  return { job_id: jobId, count: g.items.length, group: groupFolderLabel(g) };
+  state.mcpJobs.set(jobId, { type: 'flow', engine, groupId: g.id, taskIds: g.items.map((t) => t.id) });
+  showToast(`AI 软件新建了工作组「${groupFolderLabel(g)}」，共 ${g.items.length} 条，用 ${engineName} 出图`);
+  return { job_id: jobId, engine, count: g.items.length, group: groupFolderLabel(g) };
 }
 
 function mcpGetJob({ job_id }) {
@@ -3932,10 +4041,10 @@ function mcpGetJob({ job_id }) {
     tasks = g ? job.taskIds.map((id) => (g.items || []).find((t) => t.id === id)).filter(Boolean) : [];
   }
   const counts = mcpCount(tasks);
-  const queueRunning = job.type === 'gpt' ? Boolean(state.gptRunning) : Boolean(state.isRunning);
+  const queueRunning = job.type === 'gpt' ? Boolean(state.gptRunning) : isFlowEngineRunning(job.engine);
   // 队列已经停了（手动停止、没有可用账号等），剩下的排队任务不会再跑
   const finished = counts.running === 0 && (counts.pending === 0 || !queueRunning);
-  const result = { job_id, type: job.type, finished, queue_running: queueRunning, counts, tasks: tasks.map(mcpTaskView) };
+  const result = { job_id, type: job.type, engine: job.engine || job.type, finished, queue_running: queueRunning, counts, tasks: tasks.map(mcpTaskView) };
   if (finished && counts.pending > 0) result.note = `出图队列已停止，还有 ${counts.pending} 条没跑（可能是手动停止或没有可用账号）`;
   return result;
 }
@@ -3946,6 +4055,8 @@ function mcpStatus() {
   const avail = (list) => (list || []).filter((a) => !a.invalid && (!a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now)).length;
   return {
     gpt: { running: Boolean(state.gptRunning), tasks: mcpCount(state.gptTasks), accounts_available: avail(state.config.gptAccounts), accounts_total: (state.config.gptAccounts || []).length },
+    flow_page_engine: flowPageEngine(), // toki_flow_generate 现在会用哪个出图
+    gemini: { running: Boolean(state.geminiRunning), accounts_available: avail(state.config.geminiAccounts), accounts_total: (state.config.geminiAccounts || []).length },
     flow: { running: Boolean(state.isRunning), tasks: mcpCount(flowItems), groups: state.builtinGroups.length, accounts_available: avail(state.config.accounts), accounts_total: (state.config.accounts || []).length },
     ai_upscale: state.config.gptUpscaleMode || 'off',
     output_dir: state.config.outputDir
@@ -3959,10 +4070,10 @@ async function mcpStopJob(jobId) {
   const list = job.type === 'gpt' ? state.gptTasks : ((state.builtinGroups.find((x) => x.id === job.groupId) || {}).items || []);
   const tasks = job.taskIds.map((id) => list.find((t) => t.id === id)).filter(Boolean);
   const pendingIds = tasks.filter((t) => (t.status || 'pending') === 'pending').map((t) => t.id);
-  const res = await window.flowAPI.mcpCancelTasks({ type: job.type, ids: pendingIds });
+  const res = await window.flowAPI.mcpCancelTasks({ type: job.engine || job.type, ids: pendingIds });
   const removed = new Set((res && res.cancelled) || []);
   // 队列已经不在跑时，排队中的任务本来就不会再执行，同样标成已取消
-  const queueRunning = job.type === 'gpt' ? Boolean(state.gptRunning) : Boolean(state.isRunning);
+  const queueRunning = job.type === 'gpt' ? Boolean(state.gptRunning) : isFlowEngineRunning(job.engine);
   for (const t of tasks) {
     if ((t.status || 'pending') === 'pending' && (removed.has(t.id) || !queueRunning)) {
       t.status = 'failed';
@@ -3972,7 +4083,7 @@ async function mcpStopJob(jobId) {
   job.cancelled = true;
   if (job.type === 'gpt') renderGptPreview(); else { schedulePersistBuiltinGroups(); renderGroups(); }
   const running = tasks.filter((t) => t.status === 'running').length;
-  showToast(`AI 软件停止了自己的 ${job.type === 'gpt' ? 'GPT' : 'Flow'} 任务（取消 ${tasks.filter((t) => t.errorMsg && t.errorMsg.startsWith('已取消')).length} 条）`);
+  showToast(`AI 软件停止了自己的 ${job.type === 'gpt' ? 'GPT' : job.engine === 'gemini' ? 'Gemini' : 'Flow'} 任务（取消 ${tasks.filter((t) => t.errorMsg && t.errorMsg.startsWith('已取消')).length} 条）`);
   return { job_id: jobId, cancelled: tasks.filter((t) => t.errorMsg && t.errorMsg.startsWith('已取消')).length, still_running: running, note: running ? `有 ${running} 条正在出图，会出完再停` : undefined };
 }
 
@@ -3980,7 +4091,7 @@ async function mcpStop({ target, job_id }) {
   if (job_id) return mcpStopJob(job_id);
   const t = target || 'all';
   if (t === 'gpt' || t === 'all') document.getElementById('btn-gpt-stop').click();
-  if ((t === 'flow' || t === 'all') && state.isRunning) document.getElementById('btn-stop-batch').click();
+  if (t === 'flow' || t === 'all') stopFlowEngines(['flow', 'gemini'].filter(isFlowEngineRunning));
   return { stopping: t };
 }
 
@@ -4087,14 +4198,6 @@ setInterval(() => {
   if (document.getElementById('gpt-upscale-hint').textContent.startsWith('正在放大')) refreshUpscaleHint();
 }, 5000);
 
-document.getElementById('gpt-concurrency').addEventListener('change', async (e) => {
-  const val = Math.max(1, Math.min(12, Number(e.target.value) || 4));
-  e.target.value = val;
-  const res = await window.flowAPI.saveConfig({ gptConcurrency: val });
-  state.config = res.config;
-  showToast(`GPT 并发窗口数已保存为：${val}`);
-});
-
 init();
 
 
@@ -4111,10 +4214,9 @@ function updateTitlebarStatus() {
   const pill = document.getElementById('titlebar-status');
   const txt = document.getElementById('titlebar-status-text');
   if (!pill || !txt) return;
-  const active = Boolean(state.isRunning || state.gptRunning);
-  pill.classList.toggle('running', active);
-  if (state.isRunning && state.gptRunning) txt.textContent = 'Flow + GPT 运行中';
-  else if (state.isRunning) txt.textContent = 'Flow 出图中';
-  else if (state.gptRunning) txt.textContent = 'GPT 出图中';
+  const names = [state.isRunning && 'Flow', state.geminiRunning && 'Gemini', state.gptRunning && 'GPT'].filter(Boolean);
+  pill.classList.toggle('running', names.length > 0);
+  if (names.length > 1) txt.textContent = `${names.join(' + ')} 运行中`;
+  else if (names.length === 1) txt.textContent = `${names[0]} 出图中`;
   else txt.textContent = '空闲就绪';
 }

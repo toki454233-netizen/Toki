@@ -69,6 +69,9 @@ const DEFAULT_CONFIG = {
   outputDir: app.isPackaged ? path.join(app.getPath('pictures'), 'Toki 输出图片') : path.join(APP_ROOT, '输出图片'),
   accounts: [],
   gptAccounts: [],
+  geminiAccounts: [],
+  geminiConcurrency: 2,
+  flowEngine: 'flow', // 批量 Flow 页用哪个账号池出图：flow / gemini
   savedGptTasks: [],
   builtinGroups: [],
   groupRefMap: {},
@@ -133,11 +136,12 @@ function loadConfig() {
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
     const cfg = { ...DEFAULT_CONFIG, ...raw };
-    const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || [])].some(
+    const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || []), ...(cfg.geminiAccounts || [])].some(
       (a) => a && a.cookiesJson && !String(a.cookiesJson).startsWith('enc:')
     );
     cfg.accounts = transformAccountCookies(cfg.accounts, decryptSecret);
     cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptSecret);
+    cfg.geminiAccounts = transformAccountCookies(cfg.geminiAccounts, decryptSecret);
     if (hadPlaintext && safeStorage.isEncryptionAvailable()) {
       saveConfig(cfg);
     }
@@ -152,7 +156,8 @@ function saveConfig(config) {
   const toDisk = {
     ...config,
     accounts: transformAccountCookies(config.accounts, encryptSecret),
-    gptAccounts: transformAccountCookies(config.gptAccounts, encryptSecret)
+    gptAccounts: transformAccountCookies(config.gptAccounts, encryptSecret),
+    geminiAccounts: transformAccountCookies(config.geminiAccounts, encryptSecret)
   };
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(toDisk, null, 2), 'utf-8');
 }
@@ -172,6 +177,7 @@ function scanRefImages(dirPath) {
 let mainWindow = null;
 let flowManager = null;
 let gptManager = null;
+let geminiManager = null;
 
 function getActiveProfileDirs(cfgOverride) {
   const cfg = cfgOverride || loadConfig();
@@ -179,8 +185,10 @@ function getActiveProfileDirs(cfgOverride) {
   const flowDir = path.join(base, 'profiles');
   const gptDir = path.join(base, 'gpt_profiles');
   fs.mkdirSync(flowDir, { recursive: true });
+  const geminiDir = path.join(base, 'gemini_profiles');
   fs.mkdirSync(gptDir, { recursive: true });
-  return { base, flowDir, gptDir };
+  fs.mkdirSync(geminiDir, { recursive: true });
+  return { base, flowDir, gptDir, geminiDir };
 }
 
 function getFlowManager() {
@@ -406,7 +414,7 @@ async function runControlCommand(cmd, args) {
         status: a.invalid ? '未登录/失效' : a.cooldownUntil && new Date(a.cooldownUntil).getTime() > now ? `冷却到 ${a.cooldownUntil}` : '可用',
         generated: a.generatedCount || 0
       });
-      return { flow: (cfg.accounts || []).map(view), gpt: (cfg.gptAccounts || []).map(view) };
+      return { flow: (cfg.accounts || []).map(view), gemini: (cfg.geminiAccounts || []).map(view), gpt: (cfg.gptAccounts || []).map(view) };
     }
     case 'read_sheet': {
       const res = await fetchCloudPrompts(String(args.url || ''));
@@ -478,6 +486,29 @@ function getGptManager() {
     gptManager.profilesDir = gptDir;
   }
   return gptManager;
+}
+
+function getGeminiManager() {
+  const { geminiDir } = getActiveProfileDirs();
+  if (!geminiManager) {
+    const { GeminiAutomationManager } = require('./services/geminiRunner');
+    geminiManager = new GeminiAutomationManager({
+      profilesDir: geminiDir,
+      onLog: (entry) => sendToUI('flow:log', entry),
+      onStateChange: (ev) => {
+        if (ev.type === 'gemini-login-state') {
+          const latest = loadConfig();
+          latest.geminiAccounts = latest.geminiAccounts.map((a) => (a.id === ev.accountId ? { ...a, loggedIn: ev.ok, invalid: !ev.ok } : a));
+          saveConfig(latest);
+          sendToUI('gemini:accounts-updated', latest.geminiAccounts);
+        }
+        sendToUI('flow:state', ev);
+      }
+    });
+  } else {
+    geminiManager.profilesDir = geminiDir;
+  }
+  return geminiManager;
 }
 
 function sendToUI(channel, payload) {
@@ -563,6 +594,9 @@ app.on('before-quit', async () => {
   } catch {}
   try {
     if (gptManager) await gptManager.stopBatch();
+  } catch {}
+  try {
+    if (geminiManager) await geminiManager.stopBatch();
   } catch {}
 });
 
@@ -698,9 +732,9 @@ function calcDirBytes(dirPath) {
 }
 
 ipcMain.handle('cache:get-stats', () => {
-  const { flowDir, gptDir } = getActiveProfileDirs();
-  const bytes = calcDirBytes(flowDir) + calcDirBytes(gptDir) + calcDirBytes(COLOR_UNDO_DIR);
-  return { bytes, flowDir, gptDir };
+  const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
+  const bytes = calcDirBytes(flowDir) + calcDirBytes(gptDir) + calcDirBytes(geminiDir) + calcDirBytes(COLOR_UNDO_DIR);
+  return { bytes, flowDir, gptDir, geminiDir };
 });
 
 let cacheMoving = false;
@@ -724,14 +758,14 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
     ]
   });
   if (path.relative(from, to) === '') return { config: attachWallpaperUrl(cfg), dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
-  const busy = [flowManager, gptManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
+  const busy = [flowManager, gptManager, geminiManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
   if (busy || poolChecking > 0) throw new Error('正在生图、检测账号，或者登录窗口还开着。请先停下并关掉窗口，再换位置');
   cacheMoving = true;
   try {
     const res = await cacheMove.moveProfiles({
       from,
       to,
-      ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id) },
+      ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id), gemini_profiles: cfg.geminiAccounts.map((a) => a.id) },
       commit: () => saveConfig({ ...loadConfig(), cacheDir: path.relative(DATA_DIR, to) === '' ? '' : to })
     });
     return { ...res, config: attachWallpaperUrl(loadConfig()), dir: to };
@@ -742,9 +776,9 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
 
 ipcMain.handle('cache:clean', () => {
   assertCacheNotMoving();
-  const { flowDir, gptDir } = getActiveProfileDirs();
+  const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
   let freedBytes = 0;
-  for (const root of [flowDir, gptDir]) {
+  for (const root of [flowDir, gptDir, geminiDir]) {
     if (!fs.existsSync(root)) continue;
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -762,7 +796,7 @@ ipcMain.handle('cache:clean', () => {
     freedBytes += calcDirBytes(COLOR_UNDO_DIR);
     try { fs.rmSync(COLOR_UNDO_DIR, { recursive: true, force: true }); } catch {}
   }
-  const remainBytes = calcDirBytes(flowDir) + calcDirBytes(gptDir);
+  const remainBytes = calcDirBytes(flowDir) + calcDirBytes(gptDir) + calcDirBytes(geminiDir);
   return { freedBytes, remainBytes };
 });
 
@@ -1234,205 +1268,214 @@ ipcMain.handle('flow:append-batch', async (_, { tasks }) => {
   return getFlowManager().appendTasks(tasks);
 });
 
-// ---------------- ChatGPT 号池与生图 IPC ----------------
+// ---------------- 网页出图号池（ChatGPT / Gemini 共用）IPC ----------------
 
-ipcMain.handle('gpt:add-account', (_, { name, proxy, cooldownHours, cookiesJson }) => {
-  const cfg = loadConfig();
-  const id = `gpt_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  const acc = {
-    id,
-    name: name.trim(),
-    proxy: (proxy || '').trim(),
-    cooldownHours: Number(cooldownHours) || 24,
-    cooldownUntil: null,
-    loggedIn: Boolean(cookiesJson),
-    cookiesJson: cookiesJson || ''
-  };
-  cfg.gptAccounts.push(acc);
-  saveConfig(cfg);
-  return cfg.gptAccounts;
-});
-
-ipcMain.handle('gpt:import-tsv', async () => {
-  const res = await showOpenDialogRemember({
-    title: '选择批量导入号池文件 (.tsv / .txt)',
-    filters: [{ name: 'TSV/TXT', extensions: ['tsv', 'txt'] }],
-    properties: ['openFile']
-  });
-  if (res.canceled || res.filePaths.length === 0) return { imported: 0, gptAccounts: loadConfig().gptAccounts };
-
-  const content = fs.readFileSync(res.filePaths[0], 'utf-8');
-  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const cfg = loadConfig();
-  let imported = 0;
-
-  for (const line of lines) {
-    const parts = line.includes('\t') ? line.split('\t') : line.split('|');
-    const name = (parts[0] || '').trim();
-    if (!name) continue;
-    const jsonCol = parts.find((p) => /^\s*[\[{]/.test(p || ''));
-    const cooldownHours = Number((parts[2] || '').trim()) || 24;
-    const cookiesJson = (jsonCol || parts[3] || '').trim();
-
-    cfg.gptAccounts.push({
-      id: `gpt_${Date.now()}_${imported}`,
-      name,
-      proxy: '',
-      cooldownHours,
+function registerImagePool({ engine, label, key, dirKey, concurrencyKey, defaultConcurrency, getManager, onImage }) {
+  ipcMain.handle(`${engine}:add-account`, (_, { name, proxy, cooldownHours, cookiesJson }) => {
+    const cfg = loadConfig();
+    const id = `${engine}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const acc = {
+      id,
+      name: name.trim(),
+      proxy: (proxy || '').trim(),
+      cooldownHours: Number(cooldownHours) || 24,
       cooldownUntil: null,
       loggedIn: Boolean(cookiesJson),
-      cookiesJson
-    });
-    imported += 1;
-  }
-
-  saveConfig(cfg);
-  return { imported, gptAccounts: cfg.gptAccounts };
-});
-
-ipcMain.handle('gpt:delete-account', (_, accountId) => {
-  const cfg = loadConfig();
-  cfg.gptAccounts = cfg.gptAccounts.filter((a) => a.id !== accountId);
-  saveConfig(cfg);
-  return cfg.gptAccounts;
-});
-
-ipcMain.handle('gpt:clear-cooldown', (_, accountId) => {
-  const cfg = loadConfig();
-  cfg.gptAccounts = cfg.gptAccounts.map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
-  saveConfig(cfg);
-  return cfg.gptAccounts;
-});
-
-ipcMain.handle('gpt:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
-  assertCacheNotMoving();
-  const cfg = loadConfig();
-  cfg.gptAccounts = cfg.gptAccounts.map((a) => {
-    if (a.id !== id) return a;
-    const next = { ...a };
-    if (name !== undefined) next.name = name.trim() || next.name;
-    if (cookiesJson !== undefined) {
-      next.cookiesJson = cookiesJson;
-      next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
-      next.invalid = false;
-      // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
-      const profileDir = path.join(getActiveProfileDirs(cfg).gptDir, id);
-      fs.rmSync(profileDir, { recursive: true, force: true });
-    }
-    if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
-    return next;
-  });
-  saveConfig(cfg);
-  return cfg.gptAccounts;
-});
-
-ipcMain.handle('gpt:clear-pool', () => {
-  const cfg = loadConfig();
-  cfg.gptAccounts = [];
-  saveConfig(cfg);
-  return [];
-});
-
-ipcMain.handle('gpt:check-pool', async () => {
-  assertCacheNotMoving();
-  const cfg = loadConfig();
-  poolChecking++;
-  const results = await getGptManager().checkPool(cfg.gptAccounts).finally(() => { poolChecking--; });
-  const latest = loadConfig();
-  latest.gptAccounts = latest.gptAccounts.map((a) => {
-    const r = results.find((x) => x.id === a.id);
-    if (!r) return a;
-    return {
-      ...a,
-      loggedIn: r.status !== 'invalid',
-      invalid: r.status === 'invalid',
-      cooldownUntil: r.status === 'cooldown' ? new Date(Date.now() + (a.cooldownHours || 24) * 3600 * 1000).toISOString() : a.cooldownUntil
+      cookiesJson: cookiesJson || ''
     };
+    cfg[key].push(acc);
+    saveConfig(cfg);
+    return cfg[key];
   });
-  saveConfig(latest);
-  sendToUI('gpt:accounts-updated', latest.gptAccounts);
-  return latest.gptAccounts;
-});
 
-ipcMain.handle('gpt:open-login', async (_, accountId) => {
-  assertCacheNotMoving();
-  const cfg = loadConfig();
-  const acc = cfg.gptAccounts.find((a) => a.id === accountId);
-  if (!acc) throw new Error('ChatGPT 账号不存在');
-  const res = await getGptManager().openLoginWindow(acc);
-  cfg.gptAccounts = cfg.gptAccounts.map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
-  saveConfig(cfg);
-  return { ...res, gptAccounts: cfg.gptAccounts };
-});
-
-ipcMain.handle('gpt:start-batch', async (_, { tasks }) => {
-  assertCacheNotMoving();
-  const cfg = loadConfig();
-  getGptManager()
-    .startBatch({
-      tasks,
-      accounts: cfg.gptAccounts,
-      outputDir: cfg.outputDir,
-      maxConcurrency: Number(cfg.gptConcurrency) || 4,
-      groupByDate: cfg.groupByDate !== false,
-      headless: !cfg.showBrowser,
-      onTaskUpdate: (taskId, status, info) => {
-        sendToUI('flow:task-update', { taskId, status, info });
-      },
-      onTaskFailed: (failedItem) => {
-        sendToUI('gpt:task-failed', failedItem);
-      },
-      onAccountSuccess: (accountId) => {
-        const latest = loadConfig();
-        latest.gptAccounts = latest.gptAccounts.map((a) =>
-          a.id === accountId ? { ...a, generatedCount: (a.generatedCount || 0) + 1, invalid: false } : a
-        );
-        saveConfig(latest);
-        sendToUI('gpt:accounts-updated', latest.gptAccounts);
-      },
-      onAccountInvalid: (accountId) => {
-        const latest = loadConfig();
-        latest.gptAccounts = latest.gptAccounts.map((a) =>
-          a.id === accountId ? { ...a, invalid: true, loggedIn: false } : a
-        );
-        saveConfig(latest);
-        sendToUI('gpt:accounts-updated', latest.gptAccounts);
-      },
-      onAccountCooldown: (accountId, hours) => {
-        const latest = loadConfig();
-        const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
-        latest.gptAccounts = latest.gptAccounts.map((a) =>
-          a.id === accountId ? { ...a, cooldownUntil: until } : a
-        );
-        saveConfig(latest);
-        sendToUI('gpt:accounts-updated', latest.gptAccounts);
-      },
-      onImageReady: (payload) => {
-        sendToUI('gpt:image-ready', payload);
-        maybeUpscaleGptImage(payload);
-      }
-    })
-    .catch((err) => {
-      sendToUI('flow:log', {
-        time: new Date().toTimeString().slice(0, 8),
-        level: 'error',
-        message: `ChatGPT 生图异常中止: ${err.message}`
-      });
-      sendToUI('flow:state', { type: 'gpt-batch-finished' });
+  ipcMain.handle(`${engine}:import-tsv`, async () => {
+    const res = await showOpenDialogRemember({
+      title: '选择批量导入号池文件 (.tsv / .txt)',
+      filters: [{ name: 'TSV/TXT', extensions: ['tsv', 'txt'] }],
+      properties: ['openFile']
     });
-  return { started: true };
-});
+    if (res.canceled || res.filePaths.length === 0) return { imported: 0, [key]: loadConfig()[key] };
 
-ipcMain.handle('gpt:stop-batch', async () => {
-  await getGptManager().stopBatch();
-  return { stopping: true };
-});
+    const content = fs.readFileSync(res.filePaths[0], 'utf-8');
+    const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const cfg = loadConfig();
+    let imported = 0;
+
+    for (const line of lines) {
+      const parts = line.includes('\t') ? line.split('\t') : line.split('|');
+      const name = (parts[0] || '').trim();
+      if (!name) continue;
+      const jsonCol = parts.find((p) => /^\s*[\[{]/.test(p || ''));
+      const cooldownHours = Number((parts[2] || '').trim()) || 24;
+      const cookiesJson = (jsonCol || parts[3] || '').trim();
+
+      cfg[key].push({
+        id: `${engine}_${Date.now()}_${imported}`,
+        name,
+        proxy: '',
+        cooldownHours,
+        cooldownUntil: null,
+        loggedIn: Boolean(cookiesJson),
+        cookiesJson
+      });
+      imported += 1;
+    }
+
+    saveConfig(cfg);
+    return { imported, [key]: cfg[key] };
+  });
+
+  ipcMain.handle(`${engine}:delete-account`, (_, accountId) => {
+    const cfg = loadConfig();
+    cfg[key] = cfg[key].filter((a) => a.id !== accountId);
+    saveConfig(cfg);
+    return cfg[key];
+  });
+
+  ipcMain.handle(`${engine}:clear-cooldown`, (_, accountId) => {
+    const cfg = loadConfig();
+    cfg[key] = cfg[key].map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
+    saveConfig(cfg);
+    return cfg[key];
+  });
+
+  ipcMain.handle(`${engine}:update-account`, (_, { id, name, cookiesJson, cooldownHours }) => {
+    assertCacheNotMoving();
+    const cfg = loadConfig();
+    cfg[key] = cfg[key].map((a) => {
+      if (a.id !== id) return a;
+      const next = { ...a };
+      if (name !== undefined) next.name = name.trim() || next.name;
+      if (cookiesJson !== undefined) {
+        next.cookiesJson = cookiesJson;
+        next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
+        next.invalid = false;
+        // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
+        const profileDir = path.join(getActiveProfileDirs(cfg)[dirKey], id);
+        fs.rmSync(profileDir, { recursive: true, force: true });
+      }
+      if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
+      return next;
+    });
+    saveConfig(cfg);
+    return cfg[key];
+  });
+
+  ipcMain.handle(`${engine}:clear-pool`, () => {
+    const cfg = loadConfig();
+    cfg[key] = [];
+    saveConfig(cfg);
+    return [];
+  });
+
+  ipcMain.handle(`${engine}:check-pool`, async () => {
+    assertCacheNotMoving();
+    const cfg = loadConfig();
+    poolChecking++;
+    const results = await getManager().checkPool(cfg[key]).finally(() => { poolChecking--; });
+    const latest = loadConfig();
+    latest[key] = latest[key].map((a) => {
+      const r = results.find((x) => x.id === a.id);
+      if (!r) return a;
+      return {
+        ...a,
+        loggedIn: r.status !== 'invalid',
+        invalid: r.status === 'invalid',
+        cooldownUntil: r.status === 'cooldown' ? new Date(Date.now() + (a.cooldownHours || 24) * 3600 * 1000).toISOString() : a.cooldownUntil
+      };
+    });
+    saveConfig(latest);
+    sendToUI(`${engine}:accounts-updated`, latest[key]);
+    return latest[key];
+  });
+
+  ipcMain.handle(`${engine}:open-login`, async (_, accountId) => {
+    assertCacheNotMoving();
+    const cfg = loadConfig();
+    const acc = cfg[key].find((a) => a.id === accountId);
+    if (!acc) throw new Error(`${label} 账号不存在`);
+    const res = await getManager().openLoginWindow(acc);
+    const latest = loadConfig(); // 开窗口要好几秒，期间设置可能变了
+    // Gemini 会自己检查有没有登录上，不能一开窗口就算已登录
+    if (engine !== 'gemini') latest[key] = latest[key].map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
+    saveConfig(latest);
+    return { ...res, [key]: latest[key] };
+  });
+
+  ipcMain.handle(`${engine}:start-batch`, async (_, { tasks }) => {
+    assertCacheNotMoving();
+    const cfg = loadConfig();
+    getManager()
+      .startBatch({
+        tasks,
+        accounts: cfg[key],
+        outputDir: cfg.outputDir,
+        maxConcurrency: Number(cfg[concurrencyKey]) || defaultConcurrency,
+        groupByDate: cfg.groupByDate !== false,
+        headless: !cfg.showBrowser,
+        onTaskUpdate: (taskId, status, info) => {
+          sendToUI('flow:task-update', { taskId, status, info });
+        },
+        onTaskFailed: (failedItem) => {
+          sendToUI('gpt:task-failed', failedItem);
+        },
+        onAccountSuccess: (accountId) => {
+          const latest = loadConfig();
+          latest[key] = latest[key].map((a) =>
+            a.id === accountId ? { ...a, generatedCount: (a.generatedCount || 0) + 1, invalid: false, loggedIn: true } : a
+          );
+          saveConfig(latest);
+          sendToUI(`${engine}:accounts-updated`, latest[key]);
+        },
+        onAccountInvalid: (accountId) => {
+          const latest = loadConfig();
+          latest[key] = latest[key].map((a) =>
+            a.id === accountId ? { ...a, invalid: true, loggedIn: false } : a
+          );
+          saveConfig(latest);
+          sendToUI(`${engine}:accounts-updated`, latest[key]);
+        },
+        onAccountCooldown: (accountId, hours) => {
+          const latest = loadConfig();
+          const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+          latest[key] = latest[key].map((a) =>
+            a.id === accountId ? { ...a, cooldownUntil: until } : a
+          );
+          saveConfig(latest);
+          sendToUI(`${engine}:accounts-updated`, latest[key]);
+        },
+        onImageReady: (payload) => {
+          if (onImage) onImage(payload);
+        }
+      })
+      .catch((err) => {
+        sendToUI('flow:log', {
+          time: new Date().toTimeString().slice(0, 8),
+          level: 'error',
+          message: `${label} 生图异常中止: ${err.message}`
+        });
+        sendToUI('flow:state', { type: `${engine}-batch-finished` });
+      });
+    return { started: true };
+  });
+
+  ipcMain.handle(`${engine}:stop-batch`, async () => {
+    await getManager().stopBatch();
+    return { stopping: true };
+  });
+
+  ipcMain.handle(`${engine}:append-batch`, async (_, { tasks }) => {
+    return getManager().appendTasks(tasks);
+  });
+}
+
+registerImagePool({ engine: 'gpt', label: 'ChatGPT', key: 'gptAccounts', dirKey: 'gptDir', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, getManager: getGptManager, onImage: (payload) => {
+  sendToUI('gpt:image-ready', payload);
+  maybeUpscaleGptImage(payload);
+} });
+registerImagePool({ engine: 'gemini', label: 'Gemini', key: 'geminiAccounts', dirKey: 'geminiDir', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, getManager: getGeminiManager });
 
 ipcMain.handle('mcp:cancel-tasks', async (_, { type, ids }) => {
-  const mgr = type === 'gpt' ? getGptManager() : getFlowManager();
+  const mgr = type === 'gpt' ? getGptManager() : type === 'gemini' ? getGeminiManager() : getFlowManager();
   return typeof mgr.cancelTasks === 'function' ? mgr.cancelTasks(ids) : { cancelled: [] };
-});
-
-ipcMain.handle('gpt:append-batch', async (_, { tasks }) => {
-  return getGptManager().appendTasks(tasks);
 });

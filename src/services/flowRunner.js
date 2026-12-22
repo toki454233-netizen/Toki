@@ -2133,5 +2133,8 @@ class FlowAutomationManager {
 }
 
 module.exports = {
-  FlowAutomationManager
+  FlowAutomationManager,
+  buildTargetFile,
+  findExistingOutputs,
+  readImageSize
 };

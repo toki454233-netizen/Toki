@@ -29,14 +29,14 @@ const TOOLS = [
   {
     name: 'toki_status',
     title: '查看 Toki 状态',
-    description: '查看 Toki 现在是否在出图、GPT 和 Flow 各有多少任务在排队/完成/失败、可用账号数、AI 放大设置。',
+    description: '查看 Toki 现在是否在出图、GPT 和批量 Flow 页各有多少任务在排队/完成/失败、可用账号数、AI 放大设置。flow_page_engine 是批量 Flow 页现在用哪个出图（flow 或 gemini，由用户在页面上选）。',
     inputSchema: { type: 'object', properties: {} },
     annotations: { readOnlyHint: true }
   },
   {
     name: 'toki_list_accounts',
     title: '查看账号池',
-    description: '列出 Flow 和 GPT 账号的名字、状态（可用/冷却/失效）和已出图数量。不会返回 Cookie 等敏感信息。',
+    description: '列出 Flow、Gemini 和 GPT 账号的名字、状态（可用/冷却/失效）和已出图数量。不会返回 Cookie 等敏感信息。',
     inputSchema: { type: 'object', properties: {} },
     annotations: { readOnlyHint: true }
   },
@@ -64,8 +64,8 @@ const TOOLS = [
   },
   {
     name: 'toki_flow_generate',
-    title: '用 Google Flow 出图',
-    description: '新建一个「批量 Flow」工作组并开始出图（会消耗 Flow 额度）。任务会出现在 Toki 的「批量 Flow」页面，已经在出图时会追加到队列。返回 job_id，用 toki_get_job 查看进度和图片路径。',
+    title: '用 Google Flow / Gemini 出图',
+    description: '新建一个「批量 Flow」工作组并开始出图。用 Flow 还是 Gemini 由用户在该页面顶部选择，返回的 engine 会说明这次用的是哪个（会消耗对应账号的额度）。任务会出现在 Toki 的「批量 Flow」页面，已经在出图时会追加到队列。返回 job_id，用 toki_get_job 查看进度和图片路径。',
     inputSchema: {
       type: 'object',
       properties: {

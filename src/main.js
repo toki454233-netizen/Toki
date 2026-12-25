@@ -57,8 +57,6 @@ const DEFAULT_CONFIG = {
   flowUnusualCooldownHours: 1,
   flowConcurrency: 2,
   gptConcurrency: 4,
-  gptUpscaleMode: 'fast', // GPT 出图后 AI 放大：off / fast / fine
-  gptUpscaleKeepOriginal: true,
   mcpEnabled: false, // 允许 AI 软件（MCP）控制 Toki，默认关闭
   flowModel: 'Nano Banana 2.1',
   flowOutputCount: 1,
@@ -444,34 +442,6 @@ async function runControlCommand(cmd, args) {
   }
 }
 
-// ---------------- AI 放大 ----------------
-let upscaler = null;
-function getUpscaler() {
-  if (!upscaler) {
-    const { Upscaler } = require('./services/upscaler');
-    const binDir = app.isPackaged ? path.join(process.resourcesPath, 'realesrgan') : path.join(APP_ROOT, 'vendor', 'realesrgan');
-    upscaler = new Upscaler({
-      binDir,
-      onLog: (entry) => sendToUI('flow:log', entry),
-      onDone: (job) => sendToUI('gpt:image-upscaled', { taskId: job.taskId, seq: job.seq, filePath: job.filePath, width: job.width, height: job.height })
-    });
-  }
-  return upscaler;
-}
-
-function maybeUpscaleGptImage(payload) {
-  if (!payload || !payload.filePath || String(payload.taskId || '').startsWith('lv_hero_')) return; // 多镜头首图要当参考图用，不放大
-  const cfg = loadConfig();
-  const mode = cfg.gptUpscaleMode;
-  if (mode !== 'fast' && mode !== 'fine') return;
-  getUpscaler().enqueue({ filePath: payload.filePath, mode, keepOriginal: cfg.gptUpscaleKeepOriginal !== false, taskId: payload.taskId, seq: payload.seq });
-}
-
-ipcMain.handle('upscale:status', () => {
-  const u = getUpscaler();
-  return { available: u.isAvailable(), pending: u.pending(), disabledReason: u.disabledReason };
-});
-
 function getGptManager() {
   const { gptDir } = getActiveProfileDirs();
   if (!gptManager) {
@@ -592,9 +562,6 @@ app.whenReady().then(() => {
 
 app.on('before-quit', async () => {
   stopControlServer();
-  try {
-    if (upscaler) upscaler.stop();
-  } catch {}
   try {
     if (flowManager) await flowManager.stopBatch();
   } catch {}
@@ -1522,10 +1489,7 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
   });
 }
 
-registerImagePool({ engine: 'gpt', label: 'ChatGPT', key: 'gptAccounts', dirKey: 'gptDir', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, getManager: getGptManager, onImage: (payload) => {
-  sendToUI('gpt:image-ready', payload);
-  maybeUpscaleGptImage(payload);
-} });
+registerImagePool({ engine: 'gpt', label: 'ChatGPT', key: 'gptAccounts', dirKey: 'gptDir', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, getManager: getGptManager, onImage: (payload) => sendToUI('gpt:image-ready', payload) });
 registerImagePool({ engine: 'gemini', label: 'Gemini', key: 'geminiAccounts', dirKey: 'geminiDir', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, getManager: getGeminiManager });
 
 ipcMain.handle('mcp:cancel-tasks', async (_, { type, ids }) => {

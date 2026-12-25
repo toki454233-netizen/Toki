@@ -65,8 +65,6 @@ contextBridge.exposeInMainWorld('flowAPI', {
   onAccountsUpdated: (cb) => ipcRenderer.on('flow:accounts-updated', (_, data) => cb(data)),
   onGptAccountsUpdated: (cb) => ipcRenderer.on('gpt:accounts-updated', (_, data) => cb(data)),
   onGptImageReady: (cb) => ipcRenderer.on('gpt:image-ready', (_, data) => cb(data)),
-  onGptImageUpscaled: (cb) => ipcRenderer.on('gpt:image-upscaled', (_, data) => cb(data)),
-  getUpscaleStatus: () => ipcRenderer.invoke('upscale:status'),
   onMcpCommand: (cb) => ipcRenderer.on('mcp:command', (_, data) => cb(data)),
   mcpReply: (payload) => ipcRenderer.invoke('mcp:reply', payload),
   mcpReady: () => ipcRenderer.send('mcp:ready'),

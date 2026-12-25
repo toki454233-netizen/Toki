@@ -264,17 +264,6 @@
             <input type="text" id="gpt-sheet-url" placeholder="云端表格链接（Google 表格，需开启「知道链接的任何人可查看」）" title="粘贴 Google 表格链接，点「读取云端表格」自动扫描提示词；链接会记住，下次直接点读取，只加新词" />
             <button class="btn small secondary" id="btn-gpt-read-cloud" title="读取云端表格里的提示词，已在列表或输入框里的词自动跳过">☁ 读取云端表格</button>
           </div>
-          <div class="gpt-upscale-row">
-            <label title="出图下载后，在本机用 AI 把图放大 2 倍（字和线条更清晰）。快速：核显约 10 秒一张；精细：细节最好，但没有独立显卡会很慢">AI 放大
-              <select id="gpt-upscale-mode">
-                <option value="off">关闭</option>
-                <option value="fast">快速 · 2 倍（推荐）</option>
-                <option value="fine">精细 · 2 倍（需独立显卡）</option>
-              </select>
-            </label>
-            <label class="checkbox-inline" title="放大后把原图移到同目录的「原图」文件夹里"><input type="checkbox" id="gpt-upscale-keep" checked /> 保留原图</label>
-            <span class="muted" id="gpt-upscale-hint"></span>
-          </div>
           <textarea id="gpt-input" class="paste-textarea" placeholder="把提示词直接粘进来，或点上面「导入表格 / 读取云端表格」自动填入..."></textarea>
         </div>
 

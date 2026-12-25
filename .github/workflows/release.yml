@@ -54,7 +54,14 @@ jobs:
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --title "Toki $GITHUB_REF_NAME" --notes-file .github/release-notes.md
+        # 同一个版本重新发布时，覆盖原来的安装包和说明
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false --notes-file .github/release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --title "Toki $GITHUB_REF_NAME" --notes-file .github/release-notes.md
+          fi
 
   mac:
     needs: release

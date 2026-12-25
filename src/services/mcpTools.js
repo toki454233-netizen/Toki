@@ -29,7 +29,7 @@ const TOOLS = [
   {
     name: 'toki_status',
     title: '查看 Toki 状态',
-    description: '查看 Toki 现在是否在出图、GPT 和批量 Flow 页各有多少任务在排队/完成/失败、可用账号数、AI 放大设置。flow_page_engine 是批量 Flow 页现在用哪个出图（flow 或 gemini，由用户在页面上选）。',
+    description: '查看 Toki 现在是否在出图、GPT 和批量 Flow 页各有多少任务在排队/完成/失败、可用账号数。flow_page_engine 是批量 Flow 页现在用哪个出图（flow 或 gemini，由用户在页面上选）。',
     inputSchema: { type: 'object', properties: {} },
     annotations: { readOnlyHint: true }
   },

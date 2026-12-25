@@ -156,8 +156,6 @@ function renderSettings() {
   document.getElementById('gemini-concurrency').value = c.geminiConcurrency || 2;
   document.getElementById('ws-engine').value = flowPageEngine();
   syncFlowPageButtons();
-  syncUpscaleControls();
-  refreshUpscaleHint();
   refreshMcpCard();
   window.flowAPI.mcpReady(); // 配置已加载，可以接 AI 软件的指令了
   document.querySelectorAll('.chk-show-browser-sync').forEach((el) => {
@@ -4082,7 +4080,6 @@ function mcpStatus() {
     flow_page_engine: flowPageEngine(), // toki_flow_generate 现在会用哪个出图
     gemini: { running: Boolean(state.geminiRunning), accounts_available: avail(state.config.geminiAccounts), accounts_total: (state.config.geminiAccounts || []).length },
     flow: { running: Boolean(state.isRunning), tasks: mcpCount(flowItems), groups: state.builtinGroups.length, accounts_available: avail(state.config.accounts), accounts_total: (state.config.accounts || []).length },
-    ai_upscale: state.config.gptUpscaleMode || 'off',
     output_dir: state.config.outputDir
   };
 }
@@ -4176,51 +4173,11 @@ document.getElementById('btn-copy-mcp-config').addEventListener('click', async (
   showToast('MCP 配置已复制');
 });
 
-// ---------- AI 放大 ----------
-function syncUpscaleControls() {
-  const c = state.config || {};
-  const mode = ['off', 'fast', 'fine'].includes(c.gptUpscaleMode) ? c.gptUpscaleMode : 'off';
-  document.getElementById('gpt-upscale-mode').value = mode;
-  document.getElementById('gpt-upscale-keep').checked = c.gptUpscaleKeepOriginal !== false;
-  document.getElementById('gpt-upscale-keep').disabled = mode === 'off';
-}
 // 本地路径转 file:// 地址（Windows 的 C:\ 和 Mac 的 / 开头都适用）
 function toFileUrl(p) {
   const s = String(p || '').replace(/\\/g, '/');
   return 'file://' + (s.startsWith('/') ? '' : '/') + s.split('/').map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg))).join('/');
 }
-
-async function refreshUpscaleHint() {
-  const hint = document.getElementById('gpt-upscale-hint');
-  try {
-    const st = await window.flowAPI.getUpscaleStatus();
-    if (!st.available) hint.textContent = navigator.userAgent.includes('Mac') ? '（Mac 版暂不支持 AI 放大）' : '（没找到放大程序，放大不可用）';
-    else if (st.disabledReason === 'NO_GPU') hint.textContent = '（显卡不支持，已自动跳过放大）';
-    else hint.textContent = st.pending > 0 ? `正在放大，还剩 ${st.pending} 张` : '';
-  } catch {
-    hint.textContent = '';
-  }
-}
-document.getElementById('gpt-upscale-mode').addEventListener('change', async (e) => {
-  const res = await window.flowAPI.saveConfig({ gptUpscaleMode: e.target.value });
-  state.config = res.config;
-  syncUpscaleControls();
-  const label = { off: '已关闭 AI 放大', fast: 'AI 放大：快速 2 倍', fine: 'AI 放大：精细 2 倍（没有独立显卡会很慢）' }[e.target.value];
-  showToast(label);
-});
-document.getElementById('gpt-upscale-keep').addEventListener('change', async (e) => {
-  const res = await window.flowAPI.saveConfig({ gptUpscaleKeepOriginal: e.target.checked });
-  state.config = res.config;
-});
-window.flowAPI.onGptImageUpscaled(({ taskId }) => {
-  const item = state.gptTasks.find((t) => t.id === taskId);
-  if (item) renderGptPreview(); // 文件名不变，重新渲染刷新缩略图
-  refreshUpscaleHint();
-});
-window.flowAPI.onGptImageReady(() => setTimeout(refreshUpscaleHint, 300));
-setInterval(() => {
-  if (document.getElementById('gpt-upscale-hint').textContent.startsWith('正在放大')) refreshUpscaleHint();
-}, 5000);
 
 init();
 

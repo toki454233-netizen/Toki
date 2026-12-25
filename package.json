@@ -61,16 +61,7 @@
           ]
         }
       ],
-      "icon": "build/icon.ico",
-      "extraResources": [
-        {
-          "from": "vendor/realesrgan",
-          "to": "realesrgan",
-          "filter": [
-            "**/*"
-          ]
-        }
-      ]
+      "icon": "build/icon.ico"
     },
     "nsis": {
       "oneClick": false,

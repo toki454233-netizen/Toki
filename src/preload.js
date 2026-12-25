@@ -29,7 +29,8 @@ contextBridge.exposeInMainWorld('flowAPI', {
   deleteAccount: (id) => ipcRenderer.invoke('flow:delete-account', id),
   clearCooldown: (id) => ipcRenderer.invoke('flow:clear-cooldown', id),
   updateAccount: (payload) => ipcRenderer.invoke('flow:update-account', payload),
-  clearFlowPool: () => ipcRenderer.invoke('flow:clear-pool'),
+  exportFlowAccounts: () => ipcRenderer.invoke('flow:export-accounts'),
+  onExportProgress: (cb) => ipcRenderer.on('pool:export-progress', (_, data) => cb(data)),
   checkFlowPool: () => ipcRenderer.invoke('flow:check-pool'),
   openLoginWindow: (id) => ipcRenderer.invoke('flow:open-login', id),
 
@@ -42,7 +43,6 @@ contextBridge.exposeInMainWorld('flowAPI', {
   deleteGptAccount: (id) => ipcRenderer.invoke('gpt:delete-account', id),
   clearGptCooldown: (id) => ipcRenderer.invoke('gpt:clear-cooldown', id),
   updateGptAccount: (payload) => ipcRenderer.invoke('gpt:update-account', payload),
-  clearGptPool: () => ipcRenderer.invoke('gpt:clear-pool'),
   checkGptPool: () => ipcRenderer.invoke('gpt:check-pool'),
   openGptLoginWindow: (id) => ipcRenderer.invoke('gpt:open-login', id),
   startGptBatch: (payload) => ipcRenderer.invoke('gpt:start-batch', payload),

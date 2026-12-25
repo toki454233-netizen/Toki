@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { GptAutomationManager, reserveUniqueFile, sleep } = require('./gptRunner');
+const { limitError } = require('./limitText');
 const { FlowAutomationManager, buildTargetFile, findExistingOutputs, readImageSize } = require('./flowRunner');
 
 const GEMINI_URL = 'https://gemini.google.com/app';
@@ -275,7 +276,7 @@ class GeminiAutomationManager extends GptAutomationManager {
       if (settled && !st.busy) return st.img;
       if (st.img && Date.now() - start > 60000) return st.img;
       if (st.img || st.busy || !st.text) { textOnlySince = 0; continue; }
-      if (LIMIT_RE.test(st.text)) throw new Error('GPT_LIMIT');
+      if (LIMIT_RE.test(st.text)) throw limitError(st.text);
       if (!textOnlySince) textOnlySince = Date.now();
       if (Date.now() - textOnlySince > 12000) throw noRetry(`Gemini 没有出图，它回复：${st.text.replace(/\s+/g, ' ').slice(0, 80)}`);
     }

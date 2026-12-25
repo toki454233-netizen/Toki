@@ -11,6 +11,8 @@ process.env.TOKI_DATA_DIR = DATA_DIR;
 const MCP_DIR = app.isPackaged ? path.join(process.resourcesPath, 'mcp') : path.join(APP_ROOT, 'mcp');
 const { fetchSheetTasks } = require('./services/sheetsService');
 const cacheMove = require('./services/cacheMove');
+const configStore = require('./services/configStore');
+const accountExport = require('./services/accountExport');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const GPT_PROFILES_DIR = path.join(DATA_DIR, 'gpt_profiles');
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
@@ -129,26 +131,23 @@ function transformAccountCookies(list, fn) {
 
 function loadConfig() {
   ensureDataDirs();
-  if (!fs.existsSync(CONFIG_PATH)) {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf-8');
-    return { ...DEFAULT_CONFIG };
+  // 读不出来时用自动备份；备份也没有就直接报错，绝不能当成全新安装，否则下次保存会把账号清空
+  const raw = configStore.read(CONFIG_PATH);
+  if (!raw) {
+    configStore.write(CONFIG_PATH, DEFAULT_CONFIG);
+    return structuredClone(DEFAULT_CONFIG);
   }
-  try {
-    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
-    const cfg = { ...DEFAULT_CONFIG, ...raw };
-    const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || []), ...(cfg.geminiAccounts || [])].some(
-      (a) => a && a.cookiesJson && !String(a.cookiesJson).startsWith('enc:')
-    );
-    cfg.accounts = transformAccountCookies(cfg.accounts, decryptSecret);
-    cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptSecret);
-    cfg.geminiAccounts = transformAccountCookies(cfg.geminiAccounts, decryptSecret);
-    if (hadPlaintext && safeStorage.isEncryptionAvailable()) {
-      saveConfig(cfg);
-    }
-    return cfg;
-  } catch {
-    return { ...DEFAULT_CONFIG };
+  const cfg = { ...structuredClone(DEFAULT_CONFIG), ...raw };
+  const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || []), ...(cfg.geminiAccounts || [])].some(
+    (a) => a && a.cookiesJson && !String(a.cookiesJson).startsWith('enc:')
+  );
+  cfg.accounts = transformAccountCookies(cfg.accounts, decryptSecret);
+  cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptSecret);
+  cfg.geminiAccounts = transformAccountCookies(cfg.geminiAccounts, decryptSecret);
+  if (hadPlaintext && safeStorage.isEncryptionAvailable()) {
+    saveConfig(cfg);
   }
+  return cfg;
 }
 
 function saveConfig(config) {
@@ -159,7 +158,7 @@ function saveConfig(config) {
     gptAccounts: transformAccountCookies(config.gptAccounts, encryptSecret),
     geminiAccounts: transformAccountCookies(config.geminiAccounts, encryptSecret)
   };
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(toDisk, null, 2), 'utf-8');
+  configStore.write(CONFIG_PATH, toDisk);
 }
 
 function scanRefImages(dirPath) {
@@ -576,6 +575,13 @@ function createWindow() {
 
 app.whenReady().then(() => {
   ensureDataDirs();
+  try {
+    loadConfig();
+  } catch (e) {
+    dialog.showErrorBox('Toki 读不出配置文件', `${e.message}\n\n为了不丢账号，Toki 没有改动任何文件，现在会退出。\n配置文件在：${CONFIG_PATH}`);
+    app.exit(1);
+    return;
+  }
   createWindow();
   if (loadConfig().mcpEnabled) startControlServer();
 
@@ -739,8 +745,52 @@ ipcMain.handle('cache:get-stats', () => {
 
 let cacheMoving = false;
 let poolChecking = 0;
+let exporting = false;
 function assertCacheNotMoving() {
   if (cacheMoving) throw new Error('正在搬移账号缓存，请等搬完再操作');
+  if (exporting) throw new Error('正在导出账号，请等导完再操作');
+}
+
+// 导出账号：文件里有登录资料，等于账号钥匙，所以只能由用户在界面上点，存到用户自己选的位置
+async function exportAccounts(engine, key, getManager) {
+  assertCacheNotMoving();
+  const accounts = loadConfig()[key];
+  const label = { flow: 'Flow', gpt: 'GPT', gemini: 'Gemini' }[engine];
+  if (!accounts.length) throw new Error(`还没有 ${label} 账号，没有可导出的`);
+  const manager = getManager();
+  const assertIdle = () => {
+    if (manager.isRunning || poolChecking > 0) throw new Error('正在出图或检测账号，请等跑完再导出');
+  };
+  assertIdle();
+  const d = new Date();
+  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: `导出 ${label} 账号（文件里有登录资料，请自己保管好）`,
+    defaultPath: path.join(app.getPath('documents'), `Toki_${label}账号_${day}.tsv`),
+    filters: [{ name: 'TSV', extensions: ['tsv'] }]
+  });
+  if (res.canceled || !res.filePath) return { canceled: true };
+  assertCacheNotMoving();
+  assertIdle(); // 选位置的时候可能又开始出图了
+  exporting = true;
+  try {
+    const { text, noLogin } = await accountExport.collectAccounts({
+      engine,
+      accounts,
+      manager,
+      onProgress: (done, total) => sendToUI('pool:export-progress', { engine, done, total })
+    });
+    fs.writeFileSync(res.filePath, text, 'utf-8');
+    return { exported: accounts.length, noLogin, file: res.filePath };
+  } finally {
+    exporting = false;
+  }
+}
+ipcMain.handle('flow:export-accounts', () => exportAccounts('flow', 'accounts', getFlowManager));
+
+// 导入 Toki 导出的文件时，已经在号池里的账号跳过，避免同一个号出现两次
+function alreadyInPool(list, exportId) {
+  return Boolean(exportId) && list.some((a) => a.id === exportId || a.importedFrom === exportId);
 }
 
 ipcMain.handle('cache:change-dir', async (_, dir) => {
@@ -1075,11 +1125,17 @@ ipcMain.handle('flow:import-cookies', async (_, rawText) => {
   const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const cfg = loadConfig();
   let imported = 0;
+  let skipped = 0;
 
   for (const line of lines) {
     const parts = line.includes('\t') ? line.split('\t') : line.split('|');
     const name = (parts[0] || '').trim();
     if (!name) continue;
+    const exportId = accountExport.readExportId(parts);
+    if (alreadyInPool(cfg.accounts, exportId)) {
+      skipped += 1;
+      continue;
+    }
     // 兼容 2~4 列格式：备注 | CookieJSON 或 备注 | 分类 | 冷却 | CookieJSON
     let cooldownHours = 24;
     let cookiesJson = '';
@@ -1108,13 +1164,14 @@ ipcMain.handle('flow:import-cookies', async (_, rawText) => {
       cooldownHours,
       cooldownUntil: null,
       loggedIn: Boolean(cookiesJson),
-      cookiesJson
+      cookiesJson,
+      ...(exportId ? { importedFrom: exportId } : {})
     });
     imported += 1;
   }
 
   saveConfig(cfg);
-  return { imported, accounts: cfg.accounts };
+  return { imported, skipped, accounts: cfg.accounts };
 });
 
 ipcMain.handle('flow:delete-account', (_, accountId) => {
@@ -1151,13 +1208,6 @@ ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours
   });
   saveConfig(cfg);
   return cfg.accounts;
-});
-
-ipcMain.handle('flow:clear-pool', () => {
-  const cfg = loadConfig();
-  cfg.accounts = [];
-  saveConfig(cfg);
-  return [];
 });
 
 ipcMain.handle('flow:check-pool', async () => {
@@ -1300,11 +1350,17 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const cfg = loadConfig();
     let imported = 0;
+    let skipped = 0;
 
     for (const line of lines) {
       const parts = line.includes('\t') ? line.split('\t') : line.split('|');
       const name = (parts[0] || '').trim();
       if (!name) continue;
+      const exportId = accountExport.readExportId(parts);
+      if (alreadyInPool(cfg[key], exportId)) {
+        skipped += 1;
+        continue;
+      }
       const jsonCol = parts.find((p) => /^\s*[\[{]/.test(p || ''));
       const cooldownHours = Number((parts[2] || '').trim()) || 24;
       const cookiesJson = (jsonCol || parts[3] || '').trim();
@@ -1316,13 +1372,14 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
         cooldownHours,
         cooldownUntil: null,
         loggedIn: Boolean(cookiesJson),
-        cookiesJson
+        cookiesJson,
+        ...(exportId ? { importedFrom: exportId } : {})
       });
       imported += 1;
     }
 
     saveConfig(cfg);
-    return { imported, [key]: cfg[key] };
+    return { imported, skipped, [key]: cfg[key] };
   });
 
   ipcMain.handle(`${engine}:delete-account`, (_, accountId) => {
@@ -1361,12 +1418,7 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     return cfg[key];
   });
 
-  ipcMain.handle(`${engine}:clear-pool`, () => {
-    const cfg = loadConfig();
-    cfg[key] = [];
-    saveConfig(cfg);
-    return [];
-  });
+  ipcMain.handle(`${engine}:export-accounts`, () => exportAccounts(engine, key, getManager));
 
   ipcMain.handle(`${engine}:check-pool`, async () => {
     assertCacheNotMoving();
@@ -1435,11 +1487,12 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
           saveConfig(latest);
           sendToUI(`${engine}:accounts-updated`, latest[key]);
         },
-        onAccountCooldown: (accountId, hours) => {
+        onAccountCooldown: (accountId, hours, { resetAt, reason } = {}) => {
           const latest = loadConfig();
-          const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+          // 网页说了几点恢复就按它的（多等 1 分钟），没说才按设置的小时数
+          const until = new Date(resetAt ? resetAt.getTime() + 60000 : Date.now() + hours * 3600 * 1000).toISOString();
           latest[key] = latest[key].map((a) =>
-            a.id === accountId ? { ...a, cooldownUntil: until } : a
+            a.id === accountId ? { ...a, cooldownUntil: until, cooldownReason: reason || '', cooldownExact: Boolean(resetAt) } : a
           );
           saveConfig(latest);
           sendToUI(`${engine}:accounts-updated`, latest[key]);

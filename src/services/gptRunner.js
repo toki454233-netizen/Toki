@@ -1,8 +1,11 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
+const { limitError } = require('./limitText');
 
 const GPT_URL = 'https://chatgpt.com/';
+const LIMIT_RE = /You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|会有更多额度可用/i;
+const REFUSE_RE = /暂时无法创建图像/; // 没提额度，只是这条没画成
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -261,6 +264,26 @@ class GptAutomationManager {
     return reserveUniqueFile(buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate), this.reservedFiles);
   }
 
+  /** 找网页上「额度不足」之类的提示，返回那句话；侧栏标题、输入框和自己发的提示词不算 */
+  async readNotice(page, re, prompt = '') {
+    return page.evaluate(([source, flags, sent]) => {
+      const rx = new RegExp(source, flags);
+      const squash = (t) => String(t || '').replace(/\s+/g, '');
+      const mine = squash(sent);
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const el = walker.currentNode.parentElement;
+        if (!rx.test(walker.currentNode.textContent) || !el || !el.getClientRects().length) continue;
+        if (el.closest('script, style, nav, aside, [contenteditable="true"], [data-message-author-role="user"]')) continue;
+        if (mine && mine.includes(squash(walker.currentNode.textContent))) continue;
+        // 时间常常单独包在一个标签里，所以取整段话
+        const whole = (el.closest('p, li, [role="alert"], [role="status"]') || el).innerText.trim();
+        return whole || walker.currentNode.textContent.trim();
+      }
+      return '';
+    }, [re.source, re.flags, prompt]).catch(() => '');
+  }
+
   /** 在网页上出一张图并存到 targetFile（存了别的文件名就把路径返回来）。额度满抛 GPT_LIMIT，没登录抛 GPT_NOT_LOGGED_IN（Gemini 等网站改写这个方法） */
   async generateOnce({ page, task, targetFile, account, stopped }) {
     // 强制新开一个全新空白对话框（绝不在旧对话里继续发词，防止串图/长一个样子）
@@ -291,8 +314,8 @@ class GptAutomationManager {
     await editor.waitFor({ state: 'visible', timeout: 25000 });
     await sleep(1500);
 
-    const limitHit = await page.getByText(/You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|暂时无法创建图像|会有更多额度可用/i).first().isVisible().catch(() => false);
-    if (limitHit) throw new Error('GPT_LIMIT');
+    const limitHit = await this.readNotice(page, LIMIT_RE);
+    if (limitHit) throw limitError(limitHit);
 
     if (task.refImagePaths && task.refImagePaths.length > 0) {
       await this.attachImages(page, task.refImagePaths);
@@ -348,11 +371,13 @@ class GptAutomationManager {
       if (stopped()) break;
       await sleep(3000);
 
-      const hitLimit = await page.getByText(/You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|暂时无法创建图像|会有更多额度可用/i).first().isVisible().catch(() => false);
-      if (hitLimit) throw new Error('GPT_LIMIT');
+      const hitLimit = await this.readNotice(page, LIMIT_RE, finalPrompt);
+      if (hitLimit) throw limitError(hitLimit);
 
       const stopGeneratingVisible = await page.locator('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]').isVisible().catch(() => false);
       if (stopGeneratingVisible) continue;
+      const refused = await this.readNotice(page, REFUSE_RE, finalPrompt);
+      if (refused) throw Object.assign(new Error(`ChatGPT 没有出图，它回复：${refused.replace(/\s+/g, ' ').slice(0, 80)}`), { noRetry: true });
 
       const nowImgs = await getReadyImgs();
       const newImg = nowImgs.find((x) => !initialSrcSet.has(x.src)) || (nowImgs.length > initialImgs.length ? nowImgs[nowImgs.length - 1] : null);
@@ -617,13 +642,13 @@ class GptAutomationManager {
                   : `账号 ${currentAccount.name} 达到生图上限`;
                 this.log('warn', isNotLogged
                   ? `${this.siteName} 账号 [${currentAccount.name}] 未登录/Cookie失效，自动跳过并切换下一个账号...`
-                  : `${this.siteName} 账号 [${currentAccount.name}] 额度已满，自动冷却 ${currentAccount.cooldownHours || 24}h 并切号...`);
+                  : `${this.siteName} 账号 [${currentAccount.name}] 额度已满，${err.resetAt ? `${err.resetAt.toLocaleString()} 恢复` : `自动冷却 ${currentAccount.cooldownHours || 24}h`}，换下一个号。网页原话：${err.limitText || '无'}`);
                 currentAccount.cooled = true;
                 currentAccount.busy = false;
                 if (isNotLogged) {
                   if (onAccountInvalid) onAccountInvalid(currentAccount.id);
                 } else {
-                  onAccountCooldown(currentAccount.id, currentAccount.cooldownHours || 24);
+                  onAccountCooldown(currentAccount.id, currentAccount.cooldownHours || 24, { resetAt: err.resetAt, reason: err.limitText });
                 }
                 if (!(await switchAccount(currentAccount.id))) {
                   noMoreAccounts = true;

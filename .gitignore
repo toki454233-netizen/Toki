@@ -7,5 +7,7 @@ dist/
 
 # 个人数据和备份，不上传
 _备份/
+输出图片/
+*.tsv
 mcp/mcp-tools.json
 *.bak

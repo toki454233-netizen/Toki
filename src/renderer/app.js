@@ -190,6 +190,17 @@ function formatCooldownLeft(cooldownUntil) {
   return `${h}小时${m}分`;
 }
 
+// 冷却原因，例如「ChatGPT 说额度不足，今天 19:08 恢复」
+function cooldownNote(acc, short) {
+  if (!acc.cooldownReason) return `冷却 ${acc.cooldownHours || 24}h`;
+  const d = new Date(acc.cooldownUntil);
+  const today = new Date();
+  const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
+  const day = ['今天', '明天', '后天'][days] || `${d.getMonth() + 1}月${d.getDate()}日`;
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `${short} 说额度不足，${acc.cooldownExact ? '' : '预计'}${day} ${time} 恢复`;
+}
+
 function getAccountBadge(acc) {
   const now = Date.now();
   if (acc.invalid) {
@@ -1497,7 +1508,7 @@ function renderWebPool(engine) {
       <div class="acc-row-left">
         <span class="acc-row-name">${escapeHtml(acc.name)}</span>
         <span class="badge ${st.cls}">${st.text}</span>
-        <span class="acc-row-meta">已出 ${acc.generatedCount || 0} 张 · ${acc.cookiesJson ? 'Cookie 导入' : '弹窗登录'} · 冷却 ${acc.cooldownHours || 24}h</span>
+        <span class="acc-row-meta" title="${escapeHtml(st.isCool ? acc.cooldownReason || '' : '')}">已出 ${acc.generatedCount || 0} 张 · ${acc.cookiesJson ? 'Cookie 导入' : '弹窗登录'} · ${escapeHtml(st.isCool ? cooldownNote(acc, pool.short) : `冷却 ${acc.cooldownHours || 24}h`)}</span>
       </div>
       <div class="acc-row-actions">
         <button class="btn small primary" data-act="login" title="打开登录窗口">登录</button>
@@ -1594,6 +1605,33 @@ document.getElementById('btn-save-edit-acc').addEventListener('click', async () 
   showToast('账号信息已更新！');
 });
 
+async function exportPool(engine, label, run) {
+  const btn = document.getElementById(`btn-export-${engine}-pool`);
+  btn.disabled = true;
+  btn.textContent = '导出中...';
+  try {
+    const res = await run();
+    if (res.canceled) return;
+    const warn = res.noLogin.length ? `\n\n其中 ${res.noLogin.length} 个没有登录，导回来后要重新登录：\n${res.noLogin.join('、')}` : '';
+    alert(`已导出 ${res.exported} 个 ${label} 账号：\n${res.file}${warn}\n\n文件里有登录资料，拿到它的人就能用你的账号，请保管好。`);
+  } catch (e) {
+    showToast(String(e.message || e).replace(/^Error invoking remote method '[^']*': (Error: )?/, ''), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '导出账号';
+  }
+}
+window.flowAPI.onExportProgress(({ engine, done, total }) => {
+  document.getElementById(`btn-export-${engine}-pool`).textContent = `导出中 ${done}/${total}`;
+});
+document.getElementById('btn-export-flow-pool').addEventListener('click', () => exportPool('flow', 'Flow', () => window.flowAPI.exportFlowAccounts()));
+
+function tellImported(res, label) {
+  const skip = res.skipped > 0 ? `跳过 ${res.skipped} 个已经在号池里的` : '';
+  if (res.imported > 0) alert(`成功导入 ${res.imported} 个 ${label} 账号！${skip ? `（${skip}）` : ''}`);
+  else if (skip) alert(`没有新账号可导入，${skip}。`);
+}
+
 for (const [engine, pool] of Object.entries(WEB_POOLS)) {
   const $ = (id) => document.getElementById(id);
 
@@ -1611,11 +1649,7 @@ for (const [engine, pool] of Object.entries(WEB_POOLS)) {
     }
   });
 
-  $(`btn-clear-${engine}-pool`).addEventListener('click', async () => {
-    state.config[pool.key] = await window.flowAPI.imagePool(engine, 'clear-pool');
-    renderWebPool(engine);
-    showToast(`已清空 ${pool.label} 号池`);
-  });
+  $(`btn-export-${engine}-pool`).addEventListener('click', () => exportPool(engine, pool.label, () => window.flowAPI.imagePool(engine, 'export-accounts')));
 
   $(`btn-add-${engine}-account`).addEventListener('click', async () => {
     const nameInput = $(`${engine}-acc-name`);
@@ -1647,9 +1681,7 @@ for (const [engine, pool] of Object.entries(WEB_POOLS)) {
     const res = await window.flowAPI.imagePool(engine, 'import-tsv');
     state.config[pool.key] = res[pool.key];
     renderWebPool(engine);
-    if (res.imported > 0) {
-      alert(`成功导入 ${res.imported} 个 ${pool.label} 账号！`);
-    }
+    tellImported(res, pool.label);
   });
 
   $(`${engine}-concurrency`).addEventListener('change', async (e) => {
@@ -1673,12 +1705,6 @@ document.getElementById('btn-check-flow-pool').addEventListener('click', async (
     btn.disabled = false;
     btn.textContent = '检测状态';
   }
-});
-
-document.getElementById('btn-clear-flow-pool').addEventListener('click', async () => {
-  state.config.accounts = await window.flowAPI.clearFlowPool();
-  renderAccounts();
-  showToast('已清空 Flow 号池');
 });
 
 // ---------------- 长口播多批次流水线逻辑 ----------------
@@ -3889,16 +3915,14 @@ document.getElementById('btn-confirm-flow-cookie').addEventListener('click', asy
   renderAccounts();
   document.getElementById('flow-cookie-textarea').value = '';
   document.getElementById('flow-cookie-modal').classList.add('hidden');
-  alert(`成功批量导入 ${res.imported} 个 Flow 账号！`);
+  tellImported(res, 'Flow');
 });
 
 document.getElementById('btn-import-flow-file').addEventListener('click', async () => {
   const res = await window.flowAPI.importFlowCookies('');
   state.config.accounts = res.accounts;
   renderAccounts();
-  if (res.imported > 0) {
-    alert(`成功导入 ${res.imported} 个 Flow 账号！`);
-  }
+  tellImported(res, 'Flow');
 });
 
 document.querySelectorAll('.chk-show-browser-sync').forEach((el) => {

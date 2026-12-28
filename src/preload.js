@@ -16,7 +16,11 @@ contextBridge.exposeInMainWorld('flowAPI', {
   changeCacheDir: (dir) => ipcRenderer.invoke('cache:change-dir', dir),
   cleanCache: () => ipcRenderer.invoke('cache:clean'),
   scanRefImages: (dirPath) => ipcRenderer.invoke('ref:scan', dirPath),
-  batchRenameFiles: (items) => ipcRenderer.invoke('files:batch-rename', items),
+  batchRenameFiles: (payload) => ipcRenderer.invoke('files:batch-rename', payload),
+  selectRename: (kind) => ipcRenderer.invoke('dialog:select-rename', kind),
+  scanRename: (roots) => ipcRenderer.invoke('files:rename-scan', roots),
+  undoRename: () => ipcRenderer.invoke('files:rename-undo'),
+  renameUndoCount: () => ipcRenderer.invoke('files:rename-undo-count'),
   saveImageBuffer: (payload) => ipcRenderer.invoke('files:save-image', payload),
   undoColorBatch: () => ipcRenderer.invoke('files:color-undo'),
   openPath: (targetPath) => ipcRenderer.invoke('shell:open-path', targetPath),
@@ -25,7 +29,7 @@ contextBridge.exposeInMainWorld('flowAPI', {
   fetchCloudPrompts: (url) => ipcRenderer.invoke('sheets:fetch-cloud-prompts', url),
 
   addAccount: (acc) => ipcRenderer.invoke('flow:add-account', acc),
-  importFlowCookies: (rawText) => ipcRenderer.invoke('flow:import-cookies', rawText),
+  bulkImport: (payload) => ipcRenderer.invoke('pool:bulk-import', payload),
   deleteAccount: (id) => ipcRenderer.invoke('flow:delete-account', id),
   clearCooldown: (id) => ipcRenderer.invoke('flow:clear-cooldown', id),
   updateAccount: (payload) => ipcRenderer.invoke('flow:update-account', payload),
@@ -39,7 +43,6 @@ contextBridge.exposeInMainWorld('flowAPI', {
   stopBatch: () => ipcRenderer.invoke('flow:stop-batch'),
 
   addGptAccount: (acc) => ipcRenderer.invoke('gpt:add-account', acc),
-  importGptTsv: () => ipcRenderer.invoke('gpt:import-tsv'),
   deleteGptAccount: (id) => ipcRenderer.invoke('gpt:delete-account', id),
   clearGptCooldown: (id) => ipcRenderer.invoke('gpt:clear-cooldown', id),
   updateGptAccount: (payload) => ipcRenderer.invoke('gpt:update-account', payload),
@@ -65,8 +68,14 @@ contextBridge.exposeInMainWorld('flowAPI', {
   onAccountsUpdated: (cb) => ipcRenderer.on('flow:accounts-updated', (_, data) => cb(data)),
   onGptAccountsUpdated: (cb) => ipcRenderer.on('gpt:accounts-updated', (_, data) => cb(data)),
   onGptImageReady: (cb) => ipcRenderer.on('gpt:image-ready', (_, data) => cb(data)),
+  onGptImageUpscaled: (cb) => ipcRenderer.on('gpt:image-upscaled', (_, data) => cb(data)),
+  setUpscale: (mode) => ipcRenderer.invoke('upscale:set', mode),
+  onUpscaleChanged: (cb) => ipcRenderer.on('upscale:changed', (_, data) => cb(data)),
   onMcpCommand: (cb) => ipcRenderer.on('mcp:command', (_, data) => cb(data)),
   mcpReply: (payload) => ipcRenderer.invoke('mcp:reply', payload),
   mcpReady: () => ipcRenderer.send('mcp:ready'),
-  getMcpInfo: () => ipcRenderer.invoke('mcp:info')
+  getMcpInfo: () => ipcRenderer.invoke('mcp:info'),
+  getCloudInfo: () => ipcRenderer.invoke('cloud:info'),
+  setCloud: (on) => ipcRenderer.invoke('cloud:set', Boolean(on)),
+  onCloudChanged: (cb) => ipcRenderer.on('cloud:changed', (_, data) => cb(data))
 });

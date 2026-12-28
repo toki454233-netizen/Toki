@@ -2,11 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
+const MAX_SHEET_BYTES = 200 * 1024 * 1024; // 防压缩炸弹：单个工作表最多解出 200MB
+const MAX_TOTAL_BYTES = 300 * 1024 * 1024; // 整个文件加起来最多 300MB
+const MAX_COLS = 16384; // Excel 最多到 XFD 列；更大的列号是坏文件，照着算会卡死
+const MAX_CELLS = 10000000; // 所有行的宽度加起来的上限（和 Google 表格的总格数上限一样），防止几百 KB 的坏文件占满内存
+
 /**
  * 极简纯 Node ZIP Central Directory 读取器（零第三方依赖），用于读取 .xlsx 内的 XML 文件
  */
 function extractZipEntries(zipBuffer, matchFn) {
   const out = {};
+  let left = MAX_TOTAL_BYTES;
 
   // 从末尾查找 End of Central Directory (0x06054b50)
   let eocdOffset = -1;
@@ -42,11 +48,18 @@ function extractZipEntries(zipBuffer, matchFn) {
     const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
     const compressed = zipBuffer.slice(dataStart, dataStart + compSize);
 
-    if (method === 0) {
-      out[fileName] = compressed.toString('utf8');
-    } else if (method === 8) {
-      out[fileName] = zlib.inflateRawSync(compressed, { maxOutputLength: 200 * 1024 * 1024 }).toString('utf8'); // 防压缩炸弹：单个表格最多解出 200MB
-    }
+    let data;
+    if (method === 0) data = compressed;
+    else if (method === 8) {
+      try {
+        data = zlib.inflateRawSync(compressed, { maxOutputLength: Math.max(1, Math.min(MAX_SHEET_BYTES, left)) });
+      } catch (e) {
+        throw e.code === 'ERR_BUFFER_TOO_LARGE' ? new Error('表格解压后太大，请拆分后再导入') : e;
+      }
+    } else continue;
+    left -= data.length;
+    if (left < 0) throw new Error('表格解压后太大，请拆分后再导入');
+    out[fileName] = data.toString('utf8');
   }
   return out;
 }
@@ -71,55 +84,53 @@ function colRefToIndex(ref) {
   return Math.max(0, idx - 1);
 }
 
-function parseSharedStrings(xml) {
-  if (!xml) return [];
-  const strings = [];
-  const siRegex = /<(?:[\w-]+:)?si\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?si>/g;
-  let m;
-  while ((m = siRegex.exec(xml)) !== null) {
-    const inner = m[1];
-    const parts = [];
-    const tRegex = /<(?:[\w-]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?t>/g;
-    let tm;
-    while ((tm = tRegex.exec(inner)) !== null) {
-      parts.push(decodeXmlEntities(tm[1]));
+// 逐个取出 <tag …>…</tag>。不用一条正则直接配对：坏文件里有大量没关上的标签时，那样会慢到卡死
+function* elements(xml, tag) {
+  const open = new RegExp(`<(?:[\\w-]+:)?${tag}\\b`, 'g');
+  const close = new RegExp(`</(?:[\\w-]+:)?${tag}>`, 'g');
+  while (open.test(xml)) {
+    const gt = xml.indexOf('>', open.lastIndex);
+    if (gt < 0) return;
+    const attrs = xml.slice(open.lastIndex, gt);
+    if (tag === 'c' && attrs.endsWith('/')) { // 空格子 <c … />
+      open.lastIndex = gt + 1;
+      continue;
     }
-    strings.push(parts.join(''));
+    close.lastIndex = gt + 1;
+    const end = close.exec(xml);
+    if (!end) return;
+    yield { attrs, inner: xml.slice(gt + 1, end.index) };
+    open.lastIndex = close.lastIndex;
   }
-  return strings;
 }
 
-function parseSheetRows(sheetXml, sharedStrings) {
+function joinText(xml) {
+  return [...elements(xml, 't')].map((t) => decodeXmlEntities(t.inner)).join('');
+}
+
+function parseSharedStrings(xml) {
+  return xml ? [...elements(xml, 'si')].map((si) => joinText(si.inner)) : [];
+}
+
+function parseSheetRows(sheetXml, sharedStrings, budget = { cells: MAX_CELLS }) {
   if (!sheetXml) return [];
   const rows = [];
-  const rowRegex = /<(?:[\w-]+:)?row\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?row>/g;
-  let rm;
-  while ((rm = rowRegex.exec(sheetXml)) !== null) {
-    const rowInner = rm[1];
+  for (const { inner: rowInner } of elements(sheetXml, 'row')) {
     const rowCells = [];
-    const cellRegex = /<(?:[\w-]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[\w-]+:)?c>)/g;
-    let cm;
-    while ((cm = cellRegex.exec(rowInner)) !== null) {
-      const attrs = cm[1] || '';
-      const body = cm[2] || '';
+    for (const { attrs, inner: body } of elements(rowInner, 'c')) {
       if (!body) continue;
       const refMatch = attrs.match(/\br="([A-Z]+\d+)"/i);
       const typeMatch = attrs.match(/\bt="([^"]+)"/i);
       const colIdx = refMatch ? colRefToIndex(refMatch[1]) : rowCells.length;
+      if (colIdx >= MAX_COLS) continue;
       const cellType = typeMatch ? typeMatch[1] : '';
 
       let val = '';
       if (cellType === 'inlineStr' || /<(?:[\w-]+:)?is\b/i.test(body)) {
-        const parts = [];
-        const tRegex = /<(?:[\w-]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?t>/g;
-        let tm;
-        while ((tm = tRegex.exec(body)) !== null) {
-          parts.push(decodeXmlEntities(tm[1]));
-        }
-        val = parts.join('');
+        val = joinText(body);
       } else {
-        const vm = body.match(/<(?:[\w-]+:)?v\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?v>/);
-        const rawV = vm ? vm[1] : '';
+        const [v] = elements(body, 'v');
+        const rawV = v ? v.inner : '';
         if (cellType === 's') {
           const idx = Number(rawV);
           val = Number.isFinite(idx) ? (sharedStrings[idx] ?? '') : '';
@@ -129,6 +140,8 @@ function parseSheetRows(sheetXml, sharedStrings) {
       }
       rowCells[colIdx] = String(val).trim();
     }
+    budget.cells -= rowCells.length;
+    if (budget.cells < 0) throw new Error('表格太大，请拆分后再导入');
     if (rowCells.some((c) => c && c.length > 0)) {
       rows.push(rowCells.map((c) => c || ''));
     }
@@ -186,7 +199,6 @@ function rowsToPromptItems(rows) {
   if (dataRows.length === 0) return [];
 
   // 智能识别哪一列是提示词（优先按表头匹配，否则取平均字数最长的一列）
-  const maxCols = Math.max(...dataRows.map((r) => r.length));
   let promptCol = -1;
   let numCol = -1;
   let nameCol = -1;
@@ -202,15 +214,12 @@ function rowsToPromptItems(rows) {
 
   if (promptCol < 0) {
     promptCol = 0;
-    if (maxCols > 1) {
-      let bestLen = -1;
-      for (let c = 0; c < maxCols; c++) {
-        const avg = dataRows.reduce((acc, r) => acc + String(r[c] || '').length, 0) / dataRows.length;
-        if (avg > bestLen) {
-          bestLen = avg;
-          promptCol = c;
-        }
-      }
+    if (dataRows.some((r) => r.length > 1)) {
+      // 只累加有内容的格子：按「列数 × 行数」逐格算，遇到特别宽的坏表格会卡死
+      const lens = [];
+      dataRows.forEach((r) => r.forEach((v, c) => { if (v) lens[c] = (lens[c] || 0) + String(v).length; }));
+      let bestLen = lens[0] || 0;
+      lens.forEach((len, c) => { if (len > bestLen) { bestLen = len; promptCol = c; } });
       if (numCol < 0 && nameCol < 0) nameCol = promptCol === 0 ? 1 : 0;
     }
   }
@@ -258,15 +267,17 @@ function extractPromptColumns(rows) {
     }
   }
   const data = rows.slice(headerIdx + 1);
-  const nc = Math.max(...rows.map((r) => r.length));
+  const filled = []; // 每一列有内容的格子
+  data.forEach((r, ri) => r.forEach((cell, c) => {
+    const v = String(cell || '').trim();
+    if (v) (filled[c] = filled[c] || []).push({ ri, v });
+  }));
   const columns = [];
-  for (let c = 0; c < nc; c++) {
-    const vals = data.map((r, ri) => ({ ri, v: String(r[c] || '').trim() })).filter((x) => x.v);
-    if (vals.length === 0) continue;
+  filled.forEach((vals, c) => {
     const avg = vals.reduce((a, x) => a + x.v.length, 0) / vals.length;
     const header = cleanHeader(headerIdx >= 0 ? rows[headerIdx][c] : '', c);
     const promptHeader = /描述|提示词|prompt|画面|生图/i.test(header) && !/参考图/.test(header);
-    if (!(avg >= 300 || (promptHeader && avg >= 30))) continue;
+    if (!(avg >= 300 || (promptHeader && avg >= 30))) return;
     const shortHeader = header.replace(/[｜|].*$/, '').replace(/\s+/g, '').slice(0, 12);
     const items = vals.map(({ ri, v }) => ({
       row: ri,
@@ -274,7 +285,7 @@ function extractPromptColumns(rows) {
       prompt: v
     }));
     columns.push({ index: c, header, count: items.length, avgLen: Math.round(avg), items });
-  }
+  });
   return columns;
 }
 
@@ -302,8 +313,9 @@ function readSpreadsheetFile(filePath) {
         return na - nb;
       });
     if (sheetKeys.length === 0) throw new Error('未能读取 .xlsx 中的工作表数据');
+    const budget = { cells: MAX_CELLS }; // 所有工作表共用
     for (const sk of sheetKeys) {
-      const rows = parseSheetRows(entries[sk], sharedStrings);
+      const rows = parseSheetRows(entries[sk], sharedStrings, budget);
       const parsed = rowsToPromptItems(rows);
       if (parsed.length > items.length) { items = parsed; usedRows = rows; }
     }

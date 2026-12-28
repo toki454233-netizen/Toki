@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';" />
   <title>Toki</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -125,6 +125,8 @@
             </div>
             <button class="btn small secondary" id="btn-new-builtin-group">新建组</button>
             <button class="btn small secondary" id="btn-import-excel" title="导入 .xlsx / .csv / .tsv 表格（也可以直接拖进窗口）">导入表格</button>
+            <button class="btn small secondary" id="btn-clear-done-groups" title="只删掉已完成的任务，没出图和失败的留着；图片不会删">清空已完成</button>
+            <button class="btn small secondary" id="btn-clear-groups" title="删掉这一页的全部任务，已经出好的图片不会删">清空全部</button>
             <details class="menu">
               <summary class="btn small secondary" title="更多操作">⋯</summary>
               <div class="menu-pop">
@@ -264,6 +266,23 @@
             <input type="text" id="gpt-sheet-url" placeholder="云端表格链接（Google 表格，需开启「知道链接的任何人可查看」）" title="粘贴 Google 表格链接，点「读取云端表格」自动扫描提示词；链接会记住，下次直接点读取，只加新词" />
             <button class="btn small secondary" id="btn-gpt-read-cloud" title="读取云端表格里的提示词，已在列表或输入框里的词自动跳过">☁ 读取云端表格</button>
           </div>
+          <div class="gpt-upscale-row">
+            <label for="gpt-upscale-mode">AI 放大</label>
+            <select id="gpt-upscale-mode">
+              <option value="off">关闭</option>
+              <option value="fast">快速 · 2 倍</option>
+              <option value="fine">精细 · 2 倍</option>
+            </select>
+            <span class="tip-wrap" tabindex="0" aria-describedby="upscale-tip">?
+              <span class="tip-box" id="upscale-tip" role="tooltip">
+                <b>图存好以后，自动放大 2 倍</b>
+                <span class="tip-item"><b>快速</b>几秒到十几秒一张。边缘和文字更锐利，整张图更干净。缺点是真人的脸和皮肤会变得光滑，有点像画出来的。适合插画、海报、带文字的图。</span>
+                <span class="tip-item"><b>精细</b>没有独立显卡时两三分钟一张。皮肤、头发、衣服的纹理更自然，更像真实照片。适合真人照片。</span>
+                <span class="tip-item muted">原图会留在同一个文件夹的「原图」里。放大在后台一张一张做，选「关闭」马上停。</span>
+              </span>
+            </span>
+            <span class="muted" id="gpt-upscale-hint"></span>
+          </div>
           <textarea id="gpt-input" class="paste-textarea" placeholder="把提示词直接粘进来，或点上面「导入表格 / 读取云端表格」自动填入..."></textarea>
         </div>
 
@@ -284,54 +303,67 @@
       <section class="tab-panel" id="tab-rename">
         <header class="top-bar">
           <div>
-            <h2 title="日期 + 名字 + 序号&#10;选一个文件夹即可一键统一重命名，改前可实时预览。">批量重命名</h2>
+            <h2 title="命名格式自己拼，改前可以预览，改完可以撤销。">批量重命名</h2>
           </div>
           <div class="actions">
-            <button class="btn small secondary" id="btn-rename-pick-dir">选择文件夹</button>
+            <button class="btn small secondary" id="btn-rename-pick-dir" title="可以一次选多个文件夹">选择文件夹</button>
+            <button class="btn small secondary" id="btn-rename-pick-files" title="可以一次选多张，只改选中的">选择图片</button>
             <button class="btn small secondary" id="btn-rename-open-dir">打开目录</button>
-            <button class="btn small primary" id="btn-rename-apply">批量重命名</button>
+            <button class="btn small secondary" id="btn-rename-undo" disabled title="把上一次批量重命名的图片改回原来的名字">撤销上次改名</button>
+            <button class="btn small primary" id="btn-rename-apply" disabled>批量重命名</button>
           </div>
         </header>
 
         <div class="card paste-controls" id="rename-drop-card">
-          <div class="paste-ref-row" style="justify-content:space-between;">
-            <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;">
-              <span class="muted">文件夹</span>
-              <input type="text" id="rename-dir-input" placeholder="点「选择文件夹」，或把图片/文件夹拖到这里" readonly style="flex:1;min-width:0;" />
-              <button class="btn secondary small" id="btn-rename-use-output">用输出目录</button>
-            </div>
+          <input type="text" id="rename-dir-input" placeholder="把文件夹或图片拖到这里。拖文件夹：文件夹和里面的图片一起改；拖图片：只改图片" readonly />
+
+          <div class="paste-ref-row">
+            <span class="muted rename-label">命名格式</span>
+            <input type="text" id="rename-template" spellcheck="false" placeholder="点下面的按钮拼，中间的横杠和文字直接打" style="flex:1;min-width:0;" />
           </div>
-          <div class="paste-ref-row" style="margin-top:6px;">
-            <label class="muted">日期
-              <select id="rename-date-fmt" style="width:120px;">
-                <option value="YYYY-MM-DD">2026-12-18</option>
-                <option value="YYYYMMDD">20261218</option>
-                <option value="MM-DD">12-18</option>
-                <option value="none">不加日期</option>
+          <div class="paste-ref-row">
+            <span class="muted rename-label">点一下插入</span>
+            <div id="rename-tokens" class="rename-chips"></div>
+          </div>
+          <div class="paste-ref-row">
+            <span class="muted rename-label">常用格式</span>
+            <div id="rename-presets" class="rename-chips"></div>
+            <button class="btn secondary small" id="btn-rename-save-preset">存为常用</button>
+            <input type="text" id="rename-preset-name" class="hidden" maxlength="20" placeholder="起个名字，按回车保存" style="width:180px;" />
+          </div>
+
+          <div class="paste-ref-row" style="flex-wrap:wrap;">
+            <label class="muted" data-rename-token="日期">日期
+              <select id="rename-date-fmt" style="width:130px;">
+                <option value="YYYYMMDD"></option>
+                <option value="YYYY-MM-DD"></option>
+                <option value="MMDD"></option>
+                <option value="MM-DD"></option>
               </select>
             </label>
-            <label class="muted">前缀
-              <input type="text" id="rename-author" value="" placeholder="你的名字（如 Toki）" style="width:150px;" />
+            <label class="muted" data-rename-token="图片类型">图片类型
+              <input type="text" id="rename-type" placeholder="如 圣诞" style="width:130px;" />
             </label>
-            <label class="muted">起始序号
+            <label class="muted" data-rename-token="名字">名字
+              <input type="text" id="rename-author" placeholder="如 Toki" style="width:130px;" />
+            </label>
+            <label class="muted" data-rename-token="编号">编号从
               <input type="number" id="rename-start-num" value="1" min="0" style="width:64px;" />
             </label>
             <label class="muted">位数
-              <select id="rename-pad" style="width:100px;">
-                <option value="3">3位 (001)</option>
+              <select id="rename-pad" style="width:110px;">
                 <option value="2">2位 (01)</option>
+                <option value="3">3位 (001)</option>
                 <option value="1">不补零 (1)</option>
               </select>
-            </label>
-            <label class="checkbox-inline" style="margin-left:4px;">
-              <input type="checkbox" id="rename-keep-orig" />
-              <span>保留原文件名</span>
             </label>
           </div>
         </div>
 
         <div class="card" style="margin-top:12px;">
-          <div class="muted" id="rename-summary" style="margin-bottom:8px;">请先选择或拖入需要重命名的图片文件夹</div>
+          <div class="muted" id="rename-summary" style="margin-bottom:8px;"></div>
+          <div class="rename-warn hidden" id="rename-warn">这是 Toki 的输出目录。Toki 靠文件名认哪些图已经画过，改名后再跑同一批词，可能会重画并消耗额度。</div>
+          <div class="rename-warn hidden" id="rename-ref-warn"></div>
           <div id="rename-preview-list" class="paste-preview-list" style="max-height:380px;"></div>
         </div>
       </section>
@@ -480,9 +512,8 @@
               <label class="muted" title="同时开几个 Flow 窗口出图">并发
                 <input type="number" id="flow-concurrency" min="1" max="10" value="2" style="width:56px;padding:5px 8px;" />
               </label>
-              <button class="btn small pool-import" id="btn-import-flow-modal">粘贴 Cookie 导入</button>
-              <button class="btn small pool-import" id="btn-import-flow-file">文件导入</button>
-              <button class="btn small secondary" id="btn-export-flow-pool" title="把这一页的账号连同登录资料存成文件，出问题时点「文件导入」就能批量加回来">导出账号</button>
+              <button class="btn small pool-import" data-bulk-import="flow">批量导入</button>
+              <button class="btn small secondary" id="btn-export-flow-pool" title="把这一页的账号连同登录资料存成文件，出问题时用「批量导入 → Cookie 导入」就能加回来">导出账号</button>
               <button class="btn small secondary" id="btn-check-flow-pool">检测状态</button>
             </div>
           </div>
@@ -493,6 +524,7 @@
             <span class="muted">小时冷却</span>
             <button class="btn small primary" id="btn-add-account">+ 添加</button>
           </div>
+          <div class="login-queue hidden" data-login-queue="flow"></div>
           <div id="accounts-container" class="accounts-list-box"></div>
         </div>
 
@@ -502,8 +534,8 @@
               <label class="muted" title="同时开几个 GPT 窗口出图（反应人物 / 长口播首图用）">并发
                 <input type="number" id="gpt-concurrency" min="1" max="12" value="4" style="width:56px;padding:5px 8px;" />
               </label>
-              <button class="btn small pool-import" id="btn-import-gpt-tsv">文件导入</button>
-              <button class="btn small secondary" id="btn-export-gpt-pool" title="把这一页的账号连同登录资料存成文件，出问题时点「文件导入」就能批量加回来">导出账号</button>
+              <button class="btn small pool-import" data-bulk-import="gpt">批量导入</button>
+              <button class="btn small secondary" id="btn-export-gpt-pool" title="把这一页的账号连同登录资料存成文件，出问题时用「批量导入 → Cookie 导入」就能加回来">导出账号</button>
               <button class="btn small secondary" id="btn-check-gpt-pool">检测状态</button>
             </div>
           </div>
@@ -514,6 +546,7 @@
             <span class="muted">小时冷却</span>
             <button class="btn small primary" id="btn-add-gpt-account">+ 添加</button>
           </div>
+          <div class="login-queue hidden" data-login-queue="gpt"></div>
           <div id="gpt-accounts-container" class="accounts-list-box"></div>
         </div>
 
@@ -523,8 +556,8 @@
               <label class="muted" title="同时开几个 Gemini 窗口出图">并发
                 <input type="number" id="gemini-concurrency" min="1" max="12" value="2" style="width:56px;padding:5px 8px;" />
               </label>
-              <button class="btn small pool-import" id="btn-import-gemini-tsv">文件导入</button>
-              <button class="btn small secondary" id="btn-export-gemini-pool" title="把这一页的账号连同登录资料存成文件，出问题时点「文件导入」就能批量加回来">导出账号</button>
+              <button class="btn small pool-import" data-bulk-import="gemini">批量导入</button>
+              <button class="btn small secondary" id="btn-export-gemini-pool" title="把这一页的账号连同登录资料存成文件，出问题时用「批量导入 → Cookie 导入」就能加回来">导出账号</button>
               <button class="btn small secondary" id="btn-check-gemini-pool">检测状态</button>
             </div>
           </div>
@@ -535,6 +568,7 @@
             <span class="muted">小时冷却</span>
             <button class="btn small primary" id="btn-add-gemini-account">+ 添加</button>
           </div>
+          <div class="login-queue hidden" data-login-queue="gemini"></div>
           <div id="gemini-accounts-container" class="accounts-list-box"></div>
         </div>
       </section>
@@ -574,6 +608,22 @@
             <div style="display:flex;gap:8px;align-items:center;">
               <button class="btn small secondary" id="btn-copy-mcp-config">复制配置</button>
               <span class="muted" id="mcp-status-text"></span>
+            </div>
+          </div>
+          <div class="card form-card mcp-card">
+            <h3>云端 AI 控制（Muse 等）</h3>
+            <label class="checkbox-inline" style="flex-direction:row;align-items:center;gap:8px;color:var(--text);">
+              <input type="checkbox" id="cfg-cloud-enabled" /> 允许云端 AI 控制 Toki
+            </label>
+            <p class="muted mcp-tip">给不在你电脑上的 AI 用，比如 Meta 的 Muse。打开后点「复制给 Muse 的话」，发给它就行。它能下出图任务、查进度、停止自己的任务，看不到你的图片、账号名字和 Cookie。</p>
+            <p class="muted mcp-tip">这段话里有口令，拿到的人就能用你的账号出图，不要发给别人。每次打开都会换新网址和新口令，要重新发一次；关掉开关或退出 Toki 就断开。</p>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button class="btn small secondary" id="btn-copy-cloud" disabled>复制给 Muse 的话</button>
+              <span class="muted" id="cloud-status-text"></span>
+            </div>
+            <div id="cloud-install" class="hidden">
+              <p class="muted mcp-tip">第一次用要先装 Cloudflare 的连接程序 cloudflared。Windows 在 PowerShell 里运行下面这句，Mac 在终端运行 <code>brew install cloudflared</code>，装好后再打开开关：</p>
+              <input type="text" class="mcp-snippet" style="width:100%;" readonly value="winget install --id Cloudflare.cloudflared -e" />
             </div>
           </div>
           <div class="card form-card">
@@ -820,19 +870,22 @@
     </div>
   </div>
 
-  <!-- 粘贴 Flow Cookie 批量导入弹窗 -->
-  <div id="flow-cookie-modal" class="modal hidden">
+  <!-- 批量导入账号弹窗（Flow / Gemini / GPT 共用） -->
+  <div id="bulk-import-modal" class="modal hidden">
     <div class="modal-card" style="width:min(720px, 92vw);">
       <div class="modal-header">
-        <div>
-          <h3>批量导入 Google Flow Cookie 账号</h3>
-          <p class="muted">每行一个号，格式：<code>备注 | 冷却小时 | Cookie JSON</code>（支持从 Cookie-Editor 插件直接复制的 JSON 压缩成单行粘贴）</p>
-        </div>
-        <button class="btn secondary small" id="btn-close-flow-cookie">✕ 关闭</button>
+        <h3 id="bulk-title">批量导入账号</h3>
+        <button class="btn secondary small" id="btn-bulk-close">✕ 关闭</button>
       </div>
-      <textarea id="flow-cookie-textarea" class="paste-textarea" placeholder="示例（每行一个账号，用 | 或 Tab 分隔）：&#10;Flow-01 | 24 | [{&quot;name&quot;:&quot;...&quot;,&quot;domain&quot;:&quot;.google.com&quot;}]&#10;Flow-02 | 24 | [{&quot;name&quot;:&quot;...&quot;,&quot;domain&quot;:&quot;.google.com&quot;}]"></textarea>
-      <div style="display:flex;justify-content:flex-end;gap:10px;">
-        <button class="btn primary" id="btn-confirm-flow-cookie">确认批量导入</button>
+      <div class="pool-tabs bulk-tabs">
+        <button class="pool-tab active" data-bulk-mode="login">账号导入</button>
+        <button class="pool-tab" data-bulk-mode="cookie">Cookie 导入</button>
+      </div>
+      <p class="muted bulk-tip" id="bulk-tip"></p>
+      <textarea id="bulk-text" class="paste-textarea" spellcheck="false"></textarea>
+      <div class="bulk-foot">
+        <button class="btn secondary" id="btn-bulk-file">从文件导入</button>
+        <button class="btn primary" id="btn-bulk-ok">确认导入</button>
       </div>
     </div>
   </div>
@@ -892,6 +945,7 @@
     </div>
   </div>
 
+  <script src="renameRules.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

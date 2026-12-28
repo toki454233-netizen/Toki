@@ -1307,6 +1307,12 @@ select:focus, input:focus {
   gap: 8px;
 }
 
+/* 批量 Flow 顶部按钮多，窗口窄时换行，别把「开始出图」挤出画面 */
+#tab-workspace > .top-bar .actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 /* ---- 按钮：三级（主 / 次 / 危险），去粗体、去描边 ---- */
 .btn {
   font-weight: 500;
@@ -1939,10 +1945,9 @@ input[type="number"],
   box-shadow: 0 4px 14px color-mix(in srgb, var(--primary) 42%, transparent);
 }
 
-/* ---- 滑动开关（显示界面 / 按日期建文件夹 / 保留原文件名） ---- */
+/* ---- 滑动开关（显示界面 / 按日期建文件夹） ---- */
 input[type="checkbox"].chk-show-browser-sync,
-input[type="checkbox"]#cfg-group-by-date,
-input[type="checkbox"]#rename-keep-orig {
+input[type="checkbox"]#cfg-group-by-date {
   width: 32px;
   height: 18px;
   border-radius: 999px;
@@ -1954,8 +1959,7 @@ input[type="checkbox"]#rename-keep-orig {
 }
 
 input[type="checkbox"].chk-show-browser-sync::after,
-input[type="checkbox"]#cfg-group-by-date::after,
-input[type="checkbox"]#rename-keep-orig::after {
+input[type="checkbox"]#cfg-group-by-date::after {
   content: "";
   position: absolute;
   top: 2px;
@@ -1970,15 +1974,13 @@ input[type="checkbox"]#rename-keep-orig::after {
 }
 
 input[type="checkbox"].chk-show-browser-sync:checked,
-input[type="checkbox"]#cfg-group-by-date:checked,
-input[type="checkbox"]#rename-keep-orig:checked {
+input[type="checkbox"]#cfg-group-by-date:checked {
   background: var(--primary);
   border-color: var(--primary);
 }
 
 input[type="checkbox"].chk-show-browser-sync:checked::after,
-input[type="checkbox"]#cfg-group-by-date:checked::after,
-input[type="checkbox"]#rename-keep-orig:checked::after {
+input[type="checkbox"]#cfg-group-by-date:checked::after {
   background: #ffffff;
   transform: translateX(14px);
 }
@@ -2073,8 +2075,7 @@ input[type="checkbox"]#rename-keep-orig:checked::after {
 }
 
 :root[data-mode="light"] input[type="checkbox"].chk-show-browser-sync::after,
-:root[data-mode="light"] input[type="checkbox"]#cfg-group-by-date::after,
-:root[data-mode="light"] input[type="checkbox"]#rename-keep-orig::after {
+:root[data-mode="light"] input[type="checkbox"]#cfg-group-by-date::after {
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
 }
@@ -2184,7 +2185,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 }
 .pool-panel.pool-gpt .acc-row-name::before { content: 'GPT'; }
 .pool-panel.pool-gemini .acc-row-name::before { content: 'GEMINI'; }
-#flow-cookie-modal .modal-card { border-top: 4px solid var(--flow-c); }
+#bulk-import-modal .modal-card { border-top: 4px solid var(--flow-c); }
 /* 深色版简约猫爪：在选择器里垫浅色底，方便看清 */
 .icon-picker-row img[data-icon="cat-paw-minimal-dark.png"] { background: #eef1f6; }
 :root[data-mode="light"] .icon-picker-row img[data-icon="cat-paw-minimal.png"] { filter: none; background: #2b303b; }
@@ -2196,6 +2197,24 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 .sheet-col-item:hover { border-color: color-mix(in srgb, var(--primary) 40%, transparent); }
 .sheet-col-name { font-weight: 700; min-width: 0; flex: 0 1 auto; }
 .sheet-col-item .muted { margin-left: auto; font-size: 12px; white-space: nowrap; }
+
+/* GPT 出图：AI 放大和悬浮说明 */
+.gpt-upscale-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 10px; font-size: 13px; }
+.gpt-upscale-row select { padding: 5px 10px; min-width: 130px; }
+.tip-wrap { position: relative; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 50%; color: var(--muted); font-size: 12px; cursor: help; outline: none; }
+.tip-wrap:hover, .tip-wrap:focus-visible { color: var(--primary); border-color: var(--primary); }
+.tip-box { position: absolute; left: -12px; top: calc(100% + 8px); z-index: 60; width: 340px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; text-align: left; font-size: 12.5px; line-height: 1.6; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3); opacity: 0; visibility: hidden; transition: opacity 0.12s; pointer-events: none; }
+.tip-wrap:hover .tip-box, .tip-wrap:focus-visible .tip-box { opacity: 1; visibility: visible; }
+.tip-item b { margin-right: 8px; color: var(--primary); }
+
+/* 批量导入账号 */
+.bulk-tabs { align-self: flex-start; }
+.bulk-tip { margin: 0; line-height: 1.7; white-space: pre-line; }
+#bulk-text { min-height: 220px; }
+.bulk-foot { display: flex; justify-content: flex-end; gap: 10px; }
+.login-queue { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; padding: 10px 14px; font-size: 13px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--primary) 40%, transparent); background: color-mix(in srgb, var(--primary) 12%, transparent); }
+.login-queue span { flex: 1; min-width: 0; }
+.login-queue.hidden { display: none; }
 
 /* 设置：AI 软件控制（MCP） */
 .mcp-card .mcp-tip { font-size: 12px; line-height: 1.6; margin: 4px 0 8px; }
@@ -2371,3 +2390,24 @@ select option { padding: 7px 10px; border-radius: 8px; font-size: 13px; color: v
 select option::checkmark { display: none; }
 select option:is(:hover, :focus-visible):is(option) { background: color-mix(in srgb, var(--primary) 32%, transparent); outline: none; }
 select option:checked { font-weight: 700; background: color-mix(in srgb, var(--primary) 20%, transparent); box-shadow: inset 3px 0 0 var(--primary); }
+
+/* 批量重命名 */
+.rename-label { width: 72px; flex-shrink: 0; }
+.rename-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.rename-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px; font: inherit; font-size: 12.5px; cursor: pointer;
+  color: var(--text); background: var(--input-bg);
+  border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+}
+.rename-chip:hover, .rename-chip.active { border-color: var(--primary); }
+.rename-chip.active { background: color-mix(in srgb, var(--primary) 18%, var(--input-bg)); }
+.rename-chip-del { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; font: inherit; }
+.rename-chip-del:hover { color: var(--danger); }
+.rename-folder .rename-new { flex: none; }
+.rename-folder { padding: 8px 4px 4px; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.rename-warn { margin-bottom: 8px; font-size: 12.5px; color: var(--warning, #d97706); }
+.rename-new { flex: 1; min-width: 0; color: var(--success); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rename-new.same { color: var(--muted); }
+.rename-new.bad { color: var(--danger); }
+#tab-rename .task-prompt { flex: 1; min-width: 0; }

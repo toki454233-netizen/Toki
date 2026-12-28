@@ -1,4 +1,4 @@
-// 导出账号：从每个账号自己的浏览器目录里读出登录 Cookie，存成「文件导入」能直接读回来的表格。
+// 导出账号：从每个账号自己的浏览器目录里读出登录 Cookie，存成「批量导入 → Cookie 导入」能直接读回来的表格。
 // 一行一个账号，用 Tab 分隔：备注、类型、冷却小时数、Cookie JSON、账号编号。
 const fs = require('fs');
 const path = require('path');
@@ -21,6 +21,13 @@ function pickCookies(engine, cookies) {
 function hasLogin(engine, cookies) {
   const names = new Set(cookies.filter((c) => c.value).map((c) => c.name.replace(/\.\d+$/, '')));
   return SITES[engine].need.every((n) => names.has(n));
+}
+
+// 登录凭证的内容，用来认出同一个号重复导入
+function loginMark(engine, cookies) {
+  if (!Array.isArray(cookies)) return '';
+  const main = SITES[engine].need[0];
+  return cookies.filter((c) => c && c.value && (c.name === main || c.name.startsWith(`${main}.`))).map((c) => `${c.name}=${c.value}`).sort().join(';');
 }
 
 // 只在后台打开空白页读 Cookie，不访问任何网站，不弹窗口
@@ -83,4 +90,4 @@ function readExportId(parts) {
   return /^(acc|gpt|gemini)_[\d_]+$/.test(id) ? id : '';
 }
 
-module.exports = { collectAccounts, readExportId, hasLogin };
+module.exports = { collectAccounts, readExportId, hasLogin, loginMark };

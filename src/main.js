@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain: rawIpcMain, dialog, shell, nativeImage, safeStorage } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -8,10 +8,22 @@ const DATA_DIR = app.isPackaged
   ? path.join(app.getPath('userData'), 'data')
   : process.env.TOKI_DEV_DATA_DIR ? path.resolve(process.env.TOKI_DEV_DATA_DIR) : path.join(APP_ROOT, 'data'); // 开发测试可指定临时数据目录
 process.env.TOKI_DATA_DIR = DATA_DIR;
+
+// 界面指令只认主窗口发来的：其他窗口（例如 AI 放大的隐藏窗口）就算被攻破，也调不到账号和文件接口
+let mainContentsId = 0;
+const ipcMain = {
+  handle: (channel, fn) => rawIpcMain.handle(channel, (e, ...args) => {
+    if (e.sender.id !== mainContentsId) throw new Error('只接受主窗口的指令');
+    return fn(e, ...args);
+  }),
+  on: (channel, fn) => rawIpcMain.on(channel, (e, ...args) => { if (e.sender.id === mainContentsId) fn(e, ...args); })
+};
+
 const MCP_DIR = app.isPackaged ? path.join(process.resourcesPath, 'mcp') : path.join(APP_ROOT, 'mcp');
 const { fetchSheetTasks } = require('./services/sheetsService');
 const cacheMove = require('./services/cacheMove');
 const configStore = require('./services/configStore');
+const renameFiles = require('./services/renameFiles');
 const accountExport = require('./services/accountExport');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const GPT_PROFILES_DIR = path.join(DATA_DIR, 'gpt_profiles');
@@ -28,8 +40,14 @@ function resolveWallpaperUrl(fileName) {
   return pathToFileURL(full).href;
 }
 
-function attachWallpaperUrl(cfg) {
-  const out = { ...cfg };
+// 给界面看的账号：界面只需要知道有没有 Cookie，内容和密码都不给
+function publicAccounts(list) {
+  return (Array.isArray(list) ? list : []).map(({ loginSecret, ...a }) => ({ ...a, cookiesJson: a.cookiesJson ? 'saved' : '' }));
+}
+
+// 给界面看的配置
+function publicConfig(cfg) {
+  const out = { ...cfg, accounts: publicAccounts(cfg.accounts), gptAccounts: publicAccounts(cfg.gptAccounts), geminiAccounts: publicAccounts(cfg.geminiAccounts) };
   if (cfg.theme && typeof cfg.theme === 'object') {
     out.theme = { ...cfg.theme, wallpaperUrl: resolveWallpaperUrl(cfg.theme.wallpaperFile) };
   }
@@ -57,6 +75,7 @@ const DEFAULT_CONFIG = {
   flowUnusualCooldownHours: 1,
   flowConcurrency: 2,
   gptConcurrency: 4,
+  gptAiUpscale: 'off', // GPT 出图后 AI 放大：off / fast / fine，默认关闭
   mcpEnabled: false, // 允许 AI 软件（MCP）控制 Toki，默认关闭
   flowModel: 'Nano Banana 2.1',
   flowOutputCount: 1,
@@ -280,7 +299,7 @@ async function handleControlRequest(req, res) {
 }
 
 // MCP（JSON-RPC 2.0）消息处理
-async function handleMcpMessage(msg) {
+async function handleMcpMessage(msg, { tools, instructions, run = runControlCommand } = {}) {
   const { SERVER_INFO, SUPPORTED_PROTOCOLS, INSTRUCTIONS, TOOLS, TOOL_TO_CMD } = require('./services/mcpTools');
   if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return { jsonrpc: '2.0', id: (msg && msg.id) ?? null, error: { code: -32600, message: 'Invalid Request' } };
@@ -291,17 +310,17 @@ async function handleMcpMessage(msg) {
   switch (method) {
     case 'initialize': {
       const asked = params && params.protocolVersion;
-      return ok({ protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0], capabilities: { tools: { listChanged: false } }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+      return ok({ protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0], capabilities: { tools: { listChanged: false } }, serverInfo: SERVER_INFO, instructions: instructions || INSTRUCTIONS });
     }
     case 'ping':
       return isNotification ? null : ok({});
     case 'tools/list':
-      return ok({ tools: TOOLS });
+      return ok({ tools: tools || TOOLS });
     case 'tools/call': {
       const cmd = TOOL_TO_CMD[params && params.name];
       if (!cmd) return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params && params.name}` } };
       try {
-        const result = await runControlCommand(cmd, (params && params.arguments && typeof params.arguments === 'object') ? params.arguments : {});
+        const result = await run(cmd, (params && params.arguments && typeof params.arguments === 'object') ? params.arguments : {});
         return ok({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], structuredContent: result && typeof result === 'object' && !Array.isArray(result) ? result : { result } });
       } catch (e) {
         return ok({ isError: true, content: [{ type: 'text', text: `Toki 执行失败：${e.message}` }] });
@@ -312,6 +331,21 @@ async function handleMcpMessage(msg) {
       return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 }
+
+// ---------------- 云端 AI 控制（经 Cloudflare 临时通道） ----------------
+const cloudBridgeLib = require('./services/cloudBridge');
+const cloudOptions = { tools: cloudBridgeLib.CLOUD_TOOLS, instructions: cloudBridgeLib.INSTRUCTIONS, run: cloudBridgeLib.createCloudRunner((cmd, args) => runControlCommand(cmd, args)) };
+const cloudBridge = cloudBridgeLib.createCloudBridge({
+  dataDir: DATA_DIR,
+  handle: (msg) => handleMcpMessage(msg, cloudOptions),
+  onChange: () => sendToUI('cloud:changed', cloudBridge.info())
+});
+ipcMain.handle('cloud:set', (_, on) => {
+  if (on) cloudBridge.start();
+  else cloudBridge.stop();
+  return cloudBridge.info();
+});
+ipcMain.handle('cloud:info', () => cloudBridge.info());
 
 // 界面加载完、注册好监听后会发 mcp:ready；在那之前收到的指令先等一会儿
 let rendererReady = false;
@@ -375,6 +409,8 @@ function cleanRefImages(list) {
   if (list.length > 10) throw new Error('底图最多 10 张');
   return list.map((p) => {
     const abs = path.resolve(String(p || ''));
+    // 光是检查 \\电脑名\… 这种文件在不在，Windows 就会拿登录凭据去连那台电脑，所以先拦下
+    if (/^\\\\/.test(abs)) throw new Error(`底图要用本机路径，不能用网络共享地址：${p}`);
     if (String(p).includes('\0') || !IMAGE_EXT_RE.test(abs) || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`底图不存在或不是图片：${p}`);
     return abs;
   });
@@ -442,6 +478,44 @@ async function runControlCommand(cmd, args) {
   }
 }
 
+// ---------------- AI 放大 ----------------
+let upscaler = null;
+function getUpscaler() {
+  if (!upscaler) {
+    const { Upscaler } = require('./services/upscaler');
+    upscaler = new Upscaler({
+      modelDir: path.join(ASSETS_DIR, 'upscale'),
+      onLog: (entry) => sendToUI('flow:log', entry),
+      onDone: (job) => sendToUI('gpt:image-upscaled', job),
+      onChange: (st) => sendToUI('upscale:changed', st)
+    });
+  }
+  return upscaler;
+}
+
+function maybeUpscale({ filePath, taskId, seq }) {
+  if (!filePath || String(taskId || '').startsWith('lv_hero_')) return; // 多镜头首图要当参考图用，不放大
+  const mode = loadConfig().gptAiUpscale;
+  if (mode === 'fast' || mode === 'fine') getUpscaler().enqueue({ filePath, mode, taskId, seq });
+}
+
+ipcMain.handle('upscale:set', async (_, mode) => {
+  const next = ['fast', 'fine'].includes(mode) ? mode : 'off';
+  saveConfig({ ...loadConfig(), gptAiUpscale: next });
+  if (next === 'off') {
+    if (upscaler) upscaler.stop();
+    return { mode: next };
+  }
+  try {
+    await getUpscaler().prepare(next);
+    return { mode: loadConfig().gptAiUpscale };
+  } catch (e) {
+    if (loadConfig().gptAiUpscale !== next) return { mode: loadConfig().gptAiUpscale }; // 检查期间用户自己改了
+    saveConfig({ ...loadConfig(), gptAiUpscale: 'off' });
+    return { mode: 'off', error: e.message };
+  }
+});
+
 function getGptManager() {
   const { gptDir } = getActiveProfileDirs();
   if (!gptManager) {
@@ -482,7 +556,7 @@ function getGeminiManager() {
 
 function sendToUI(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
+    mainWindow.webContents.send(channel, channel.endsWith(':accounts-updated') ? publicAccounts(payload) : payload);
   }
 }
 
@@ -521,6 +595,7 @@ function createWindow() {
     }
   });
 
+  mainContentsId = mainWindow.webContents.id;
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('did-start-loading', () => { rendererReady = false; });
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
@@ -539,6 +614,7 @@ function createWindow() {
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
   });
+  mainWindow.on('closed', () => { if (upscaler) upscaler.stop(); }); // 隐藏窗口不关，软件就退不出去
   mainWindow.setMenuBarVisibility(false);
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
@@ -562,6 +638,8 @@ app.whenReady().then(() => {
 
 app.on('before-quit', async () => {
   stopControlServer();
+  cloudBridge.stop();
+  if (upscaler) upscaler.stop();
   try {
     if (flowManager) await flowManager.stopBatch();
   } catch {}
@@ -618,7 +696,7 @@ async function showOpenDialogRemember(opts) {
 ipcMain.handle('config:get', () => {
   const cfg = loadConfig();
   return {
-    config: attachWallpaperUrl(cfg),
+    config: publicConfig(cfg),
     refImages: []
   };
 });
@@ -626,7 +704,8 @@ ipcMain.handle('config:get', () => {
 ipcMain.handle('config:save', (_, partial) => {
   const current = loadConfig();
   const cleanPartial = { ...partial };
-  delete cleanPartial.cacheDir; // 缓存目录只能走 cache:change-dir，保证登录状态一起搬
+  // 缓存目录只能走 cache:change-dir，保证登录状态一起搬；账号只能走账号自己的接口，免得名单被整个盖掉
+  for (const k of ['cacheDir', 'accounts', 'gptAccounts', 'geminiAccounts']) delete cleanPartial[k];
   if (cleanPartial.theme && typeof cleanPartial.theme === 'object') {
     const cleanTheme = { ...cleanPartial.theme };
     delete cleanTheme.wallpaperUrl;
@@ -646,7 +725,7 @@ ipcMain.handle('config:save', (_, partial) => {
     mainWindow.setIcon(nativeImage.createFromPath(iconPath));
   }
   return {
-    config: attachWallpaperUrl(next),
+    config: publicConfig(next),
     refImages: []
   };
 });
@@ -686,6 +765,14 @@ ipcMain.handle('dialog:select-dir', async (_, title) => {
   });
   if (res.canceled || res.filePaths.length === 0) return null;
   return res.filePaths[0];
+});
+
+// 批量重命名：可以一次选多个文件夹，或多张图片（Windows 的窗口不能同时选这两种）
+ipcMain.handle('dialog:select-rename', async (_, kind) => {
+  const res = await showOpenDialogRemember(kind === 'images'
+    ? { title: '选择要改名的图片（可多选）', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] }
+    : { title: '选择要改名的文件夹（可多选）', properties: ['openDirectory', 'multiSelections'] });
+  return res.canceled ? [] : res.filePaths;
 });
 
 function calcDirBytes(dirPath) {
@@ -747,7 +834,7 @@ async function exportAccounts(engine, key, getManager) {
       manager,
       onProgress: (done, total) => sendToUI('pool:export-progress', { engine, done, total })
     });
-    fs.writeFileSync(res.filePath, text, 'utf-8');
+    fs.writeFileSync(res.filePath, text, { encoding: 'utf-8', mode: 0o600 }); // Mac 上新文件只有自己能读
     return { exported: accounts.length, noLogin, file: res.filePath };
   } finally {
     exporting = false;
@@ -758,6 +845,111 @@ ipcMain.handle('flow:export-accounts', () => exportAccounts('flow', 'accounts', 
 // 导入 Toki 导出的文件时，已经在号池里的账号跳过，避免同一个号出现两次
 function alreadyInPool(list, exportId) {
   return Boolean(exportId) && list.some((a) => a.id === exportId || a.importedFrom === exportId);
+}
+
+// ---------------- 批量导入账号 ----------------
+const POOLS = {
+  flow: { key: 'accounts', prefix: 'acc', autoName: 'Flow' },
+  gpt: { key: 'gptAccounts', prefix: 'gpt', autoName: '免费' },
+  gemini: { key: 'geminiAccounts', prefix: 'gemini', autoName: 'Gemini' }
+};
+
+function newAccount(pool, i, extra) {
+  return { id: `${pool.prefix}_${Date.now()}_${i}`, name: '', proxy: '', cooldownHours: 24, cooldownUntil: null, loggedIn: false, cookiesJson: '', ...extra };
+}
+
+// 两份 Cookie 的登录凭证一样，就是同一个号
+function sameLogin(engine, list, cookies) {
+  const mark = accountExport.loginMark(engine, cookies);
+  return Boolean(mark) && list.some((a) => {
+    try { return accountExport.loginMark(engine, JSON.parse(a.cookiesJson || '[]')) === mark; } catch { return false; }
+  });
+}
+
+function importCookies(engine, texts) {
+  const { parseCookieText } = require('./services/accountImport');
+  const pool = POOLS[engine];
+  const cfg = loadConfig();
+  const list = cfg[pool.key];
+  const out = { imported: 0, skipped: 0, bad: [], noLogin: [], ids: [] };
+  for (const { text, name: fileName } of texts) {
+    const { rows, bad } = parseCookieText(text);
+    bad.forEach((n) => out.bad.push(`${texts.length > 1 ? `${fileName} ` : ''}第 ${n} 行`));
+    rows.forEach((r, i) => {
+      const exportId = accountExport.readExportId(r.tail);
+      if (alreadyInPool(list, exportId) || (r.cookies && sameLogin(engine, list, r.cookies))) {
+        out.skipped += 1;
+        return;
+      }
+      let n = list.length + 1;
+      while (!r.name && list.some((a) => a.name === `${pool.autoName}-${String(n).padStart(2, '0')}`)) n += 1;
+      const name = r.name || (rows.length === 1 && fileName) || `${pool.autoName}-${String(n).padStart(2, '0')}`;
+      if (!r.cookies || !accountExport.hasLogin(engine, r.cookies)) out.noLogin.push(name);
+      const acc = newAccount(pool, out.imported, { name, cooldownHours: r.cooldownHours, loggedIn: Boolean(r.cookies), cookiesJson: r.cookies ? JSON.stringify(r.cookies) : '', ...(exportId ? { importedFrom: exportId } : {}) });
+      list.push(acc);
+      out.ids.push(acc.id);
+      out.imported += 1;
+    });
+  }
+  if (out.imported) saveConfig(cfg);
+  return { ...out, accounts: publicAccounts(cfg[pool.key]) };
+}
+
+function importLogins(engine, texts) {
+  const { parseAccountText } = require('./services/accountImport');
+  const pool = POOLS[engine];
+  const cfg = loadConfig();
+  const list = cfg[pool.key];
+  const out = { imported: 0, skipped: 0, bad: [], passwordNotSaved: false, ids: [] };
+  for (const { text, name: fileName } of texts) {
+    const { rows, bad } = parseAccountText(text);
+    bad.forEach((n) => out.bad.push(`${texts.length > 1 ? `${fileName} ` : ''}第 ${n} 行`));
+    rows.forEach((r) => {
+      const email = r.email.toLowerCase();
+      if (list.some((a) => [a.loginEmail, a.name].some((x) => String(x || '').toLowerCase() === email))) {
+        out.skipped += 1;
+        return;
+      }
+      // 密码在配置里一直是加密的，只有打开登录窗口填写时才解开；这台电脑加密不了就不存
+      const secret = encryptSecret(r.password);
+      const canStore = secret.startsWith('enc:') && secret !== r.password;
+      if (r.password && !canStore) out.passwordNotSaved = true;
+      const short = r.email.split('@')[0]; // 名字会出现在日志和 AI 软件的查询里，所以不放完整邮箱
+      const name = list.some((a) => a.name === short) ? `${short}-${list.length + 1}` : short;
+      const acc = newAccount(pool, out.imported, { name, loginEmail: r.email, ...(r.password && canStore ? { loginSecret: secret } : {}) });
+      list.push(acc);
+      out.ids.push(acc.id);
+      out.imported += 1;
+    });
+  }
+  if (out.imported) saveConfig(cfg);
+  return { ...out, accounts: publicAccounts(cfg[pool.key]) };
+}
+
+ipcMain.handle('pool:bulk-import', async (_, { engine, mode, text, fromFile } = {}) => {
+  if (!Object.hasOwn(POOLS, engine) || !['login', 'cookie'].includes(mode)) throw new Error('不认识的导入方式');
+  assertCacheNotMoving();
+  let texts = [{ text: String(text || ''), name: '' }];
+  if (fromFile) {
+    const res = await showOpenDialogRemember({
+      title: mode === 'cookie' ? '选择 Cookie 文件（可以多选）' : '选择账号文件',
+      filters: [{ name: '文本 / 表格 / JSON', extensions: ['txt', 'tsv', 'csv', 'json'] }],
+      properties: ['openFile', 'multiSelections']
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    texts = res.filePaths.map((p) => {
+      if (fs.statSync(p).size > 50 * 1024 * 1024) throw new Error(`文件太大：${path.basename(p)}`);
+      return { text: fs.readFileSync(p, 'utf-8'), name: path.parse(p).name };
+    });
+    assertCacheNotMoving(); // 选文件的时候可能开始搬缓存了
+  }
+  return mode === 'cookie' ? importCookies(engine, texts) : importLogins(engine, texts);
+});
+
+// 账号导入的号：登录窗口打开后自动填邮箱和密码，验证由用户自己完成
+function helpLogin(engine, manager, acc) {
+  if (!acc.loginEmail) return;
+  require('./services/loginFill').fillLogin(manager.loginContexts.get(acc.id), engine, { email: acc.loginEmail, getPassword: () => decryptSecret(acc.loginSecret) }).catch(() => {});
 }
 
 ipcMain.handle('cache:change-dir', async (_, dir) => {
@@ -774,7 +966,7 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
       ...(process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'].map((d) => ({ dir: d, reason: systemReason })) : [])
     ]
   });
-  if (path.relative(from, to) === '') return { config: attachWallpaperUrl(cfg), dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
+  if (path.relative(from, to) === '') return { config: publicConfig(cfg), dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
   const busy = [flowManager, gptManager, geminiManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
   if (busy || poolChecking > 0) throw new Error('正在生图、检测账号，或者登录窗口还开着。请先停下并关掉窗口，再换位置');
   cacheMoving = true;
@@ -785,7 +977,7 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
       ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id), gemini_profiles: cfg.geminiAccounts.map((a) => a.id) },
       commit: () => saveConfig({ ...loadConfig(), cacheDir: path.relative(DATA_DIR, to) === '' ? '' : to })
     });
-    return { ...res, config: attachWallpaperUrl(loadConfig()), dir: to };
+    return { ...res, config: publicConfig(loadConfig()), dir: to };
   } finally {
     cacheMoving = false;
   }
@@ -844,86 +1036,77 @@ ipcMain.handle('ref:scan', (_, dirPath) => {
   return scanRefImages(dirPath);
 });
 
-// 图片写入和改名的目录兜底检查：系统目录、程序安装目录、软件数据目录一律不许动
-function isForbiddenWritePath(p) {
-  const target = path.resolve(String(p || '')).toLowerCase() + path.sep;
-  const macRoots = process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'] : [];
-  const roots = [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData, ...macRoots, DATA_DIR, app.isPackaged ? APP_ROOT : '']
-    .filter(Boolean)
-    .map((r) => path.resolve(r).toLowerCase() + path.sep);
-  return roots.some((r) => target.startsWith(r));
+// 真实位置：目录联接、短文件名都还原；还没建的文件夹按最近的上级算
+function realPath(p) {
+  const full = path.resolve(p);
+  for (let cur = full; ; cur = path.dirname(cur)) {
+    try { return path.join(fs.realpathSync.native(cur), path.relative(cur, full)); } catch {}
+    if (path.dirname(cur) === cur) return full;
+  }
 }
 
-ipcMain.handle('files:batch-rename', (_, items) => {
-  if (!Array.isArray(items) || items.length === 0) return { renamed: 0, errors: [] };
-  const tempMoves = [];
-  const errors = [];
-  const stamp = Date.now();
-  // 第一阶段：先全部改成唯一临时名，避免目标文件名互相碰撞覆盖
-  items.forEach((it, idx) => {
-    try {
-      if (!it.oldPath || !it.newPath || it.oldPath === it.newPath) return;
-      if (String(it.oldPath).includes('\0') || String(it.newPath).includes('\0')) {
-        errors.push('非法路径字符');
-        return;
-      }
-      if (!IMAGE_EXT_RE.test(it.oldPath) || !IMAGE_EXT_RE.test(it.newPath)) {
-        errors.push(`仅允许重命名图片文件: ${path.basename(it.oldPath)}`);
-        return;
-      }
-      const oldResolved = path.resolve(it.oldPath);
-      const newResolved = path.resolve(it.newPath);
-      if (isForbiddenWritePath(oldResolved) || isForbiddenWritePath(newResolved)) {
-        errors.push(`不允许改动系统或软件目录里的文件: ${path.basename(it.oldPath)}`);
-        return;
-      }
-      if (path.dirname(oldResolved) !== path.dirname(newResolved)) {
-        errors.push(`禁止跨目录重命名: ${path.basename(it.oldPath)}`);
-        return;
-      }
-      if (!fs.existsSync(oldResolved)) {
-        errors.push(`找不到文件: ${oldResolved}`);
-        return;
-      }
-      const dir = path.dirname(oldResolved);
-      const ext = path.extname(oldResolved);
-      const tmpPath = path.join(dir, `__rename_tmp_${stamp}_${idx}${ext}`);
-      fs.renameSync(oldResolved, tmpPath);
-      tempMoves.push({ tmpPath, newPath: newResolved, oldPath: oldResolved });
-    } catch (e) {
-      errors.push(`${path.basename(it.oldPath || '')}: ${e.message}`);
-    }
+// 图片写入和改名的目录兜底检查：系统目录、程序安装目录、软件数据和账号目录一律不许动。
+// 一次操作建一个检查函数，批量改名时同一个文件夹只查一次
+function forbiddenWriteCheck() {
+  const macRoots = process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'] : [];
+  const { cacheDir } = loadConfig();
+  const profileRoots = cacheDir ? ['profiles', 'gpt_profiles', 'gemini_profiles'].map((k) => path.join(cacheDir, k)) : [];
+  const key = (p) => path.resolve(p).toLowerCase() + path.sep;
+  const roots = [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData, ...macRoots, DATA_DIR, ...profileRoots, app.isPackaged ? APP_ROOT : '']
+    .filter(Boolean)
+    .flatMap((r) => [key(r), key(realPath(r))]);
+  const realDirs = new Map();
+  return (p) => {
+    const full = path.resolve(String(p || ''));
+    if (/^\\\\[?.]\\/.test(full)) return true; // \\?\ 和 \\.\ 开头的写法会绕过下面的比较，正常不会用到
+    const dir = path.dirname(full);
+    if (!realDirs.has(dir)) realDirs.set(dir, realPath(dir));
+    const targets = [key(full), key(path.join(realDirs.get(dir), path.basename(full)))];
+    return roots.some((r) => targets.some((t) => t.startsWith(r)));
+  };
+}
+
+// 这些文件夹（以及装着它们的上级文件夹）改了名会出问题：系统的桌面、下载等，还有 Toki 自己用的
+function keptFolderCheck() {
+  const cfg = loadConfig();
+  const isForbidden = forbiddenWriteCheck();
+  const known = ['home', 'desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'appData'].map((k) => {
+    try { return app.getPath(k); } catch { return ''; }
   });
-  // 第二阶段：改成最终目标名（若磁盘上已存在同名文件则自动加 _dup 后缀防止覆盖）
-  let renamed = 0;
-  for (const m of tempMoves) {
-    try {
-      let finalPath = m.newPath;
-      if (fs.existsSync(finalPath)) {
-        const parsed = path.parse(finalPath);
-        let k = 1;
-        while (fs.existsSync(path.join(parsed.dir, `${parsed.name}_${k}${parsed.ext}`))) k += 1;
-        finalPath = path.join(parsed.dir, `${parsed.name}_${k}${parsed.ext}`);
-      }
-      fs.renameSync(m.tmpPath, finalPath);
-      renamed += 1;
-    } catch (e) {
-      errors.push(`${path.basename(m.oldPath)}: ${e.message}`);
-    }
-  }
-  return { renamed, errors };
+  const kept = [...known, APP_ROOT, DATA_DIR, cfg.outputDir, cfg.cacheDir].filter(Boolean)
+    .map((k) => path.resolve(String(k)).toLowerCase() + path.sep);
+  return (p) => {
+    const self = path.resolve(String(p)).toLowerCase() + path.sep;
+    return isForbidden(p) || kept.some((k) => k.startsWith(self));
+  };
+}
+
+const renameUndo = renameFiles.createUndo(path.join(DATA_DIR, 'rename_undo.json'));
+
+ipcMain.handle('files:rename-scan', (_, roots) => renameFiles.scan(roots, keptFolderCheck()));
+
+ipcMain.handle('files:batch-rename', (_, { files, folders } = {}) => {
+  const toMoves = (list) => (Array.isArray(list) ? list : []).map((it) => ({ from: it?.oldPath, to: it?.newPath }));
+  const res = renameFiles.renameAll(toMoves(files), toMoves(folders), forbiddenWriteCheck(), keptFolderCheck());
+  try { renameUndo.push(res.moved); } catch (e) { res.errors.push(`撤销记录没存上：${e.message}`); }
+  return { renamed: res.moved.length, moved: res.moved, errors: res.errors };
 });
+
+ipcMain.handle('files:rename-undo', () => renameUndo.undo(forbiddenWriteCheck(), keptFolderCheck()));
+ipcMain.handle('files:rename-undo-count', () => renameUndo.count());
 
 const colorUndoStack = [];
 const COLOR_UNDO_DIR = path.join(DATA_DIR, 'color_undo_cache');
 
-ipcMain.handle('files:save-image', (_, { filePath, base64Data, undoBatchId, isCopy }) => {
+ipcMain.handle('files:save-image', (_, { filePath, base64Data, undoBatchId: rawBatchId, isCopy }) => {
+  const undoBatchId = String(rawBatchId || '').replace(/[^a-zA-Z0-9_-]/g, '_'); // 会当成文件夹名用，删的时候也用它
   if (!filePath || !base64Data) throw new Error('参数不完整');
   if (String(filePath).includes('\0') || !IMAGE_EXT_RE.test(filePath)) {
     throw new Error('仅允许写入图片文件 (.png / .jpg / .jpeg / .webp)');
   }
   const safeTargetPath = path.resolve(filePath);
-  if (isForbiddenWritePath(safeTargetPath)) throw new Error('不允许写入系统或软件目录');
+  const isForbidden = forbiddenWriteCheck();
+  if (isForbidden(safeTargetPath) || isForbidden(realPath(safeTargetPath))) throw new Error('不允许写入系统或软件目录');
   if (undoBatchId) {
     let batch = colorUndoStack.find((b) => b.id === undoBatchId);
     if (!batch) {
@@ -938,7 +1121,7 @@ ipcMain.handle('files:save-image', (_, { filePath, base64Data, undoBatchId, isCo
     if (isCopy) {
       batch.entries.push({ type: 'copy', targetPath: safeTargetPath });
     } else if (fs.existsSync(safeTargetPath)) {
-      const batchDir = path.join(COLOR_UNDO_DIR, String(undoBatchId).replace(/[^a-zA-Z0-9_-]/g, '_'));
+      const batchDir = path.join(COLOR_UNDO_DIR, undoBatchId);
       fs.mkdirSync(batchDir, { recursive: true });
       const backupPath = path.join(batchDir, `${batch.entries.length}_${path.basename(safeTargetPath)}`);
       fs.copyFileSync(safeTargetPath, backupPath);
@@ -984,10 +1167,23 @@ ipcMain.handle('shell:open-path', (_, targetPath) => {
 // 只允许公网 https 地址：不允许本机或局域网（防止被拿来探测内网）
 function assertPublicHttps(u) {
   if (u.protocol !== 'https:') throw new Error('只支持 https 开头的表格链接');
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || /^(::1?|f[cd][0-9a-f]{2}:|fe80:)/.test(host)) {
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''); // 「localhost.」和「localhost」是同一个地方
+  const oneWord = !/[.:]/.test(host); // localhost、nas 这种没有点的名字只在本机或局域网有效
+  if (oneWord || host.endsWith('.localhost') || host.endsWith('.local') || /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.1[89]\.)/.test(host) || /^(::1?|f[cd][0-9a-f]{2}:|fe80:)/.test(host)) {
     throw new Error('不支持本机或局域网地址，请使用公开的表格链接');
   }
+}
+
+// 边下载边数大小，太大就停：对方不报大小时，不能先全部收进内存再检查
+async function readTextLimited(res, maxBytes) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of res.body || []) {
+    size += c.length;
+    if (size > maxBytes) throw new Error('表格太大（超过 30MB），请拆分后再读');
+    chunks.push(c);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 // 手动跟随跳转，每一跳都重新检查地址（最多 5 跳）
@@ -1041,7 +1237,7 @@ async function fetchCloudPrompts(rawUrl) {
     if (!res.ok) throw new Error(`读取失败（HTTP ${res.status}）${res.status === 401 || res.status === 403 ? '：表格没有公开，请改成「知道链接的任何人可查看」' : res.status === 404 ? '：找不到这张表格，请检查链接是否复制完整' : ''}`);
     const len = Number(res.headers.get('content-length') || 0);
     if (len > 30 * 1024 * 1024) throw new Error('表格太大（超过 30MB），请拆分后再读');
-    text = await res.text();
+    text = await readTextLimited(res, 90 * 1024 * 1024); // 一个汉字占 3 字节，所以按 30M 字算
     if (text.length > 30 * 1024 * 1024) throw new Error('表格太大（超过 30MB），请拆分后再读');
   } catch (e) {
     if (e.name === 'AbortError') throw new Error('读取超时，请检查网络或代理');
@@ -1072,87 +1268,21 @@ ipcMain.handle('flow:add-account', (_, { name, proxy, cooldownHours, cookiesJson
   };
   cfg.accounts.push(acc);
   saveConfig(cfg);
-  return cfg.accounts;
-});
-
-ipcMain.handle('flow:import-cookies', async (_, rawText) => {
-  let content = rawText || '';
-  if (!content.trim()) {
-    const res = await showOpenDialogRemember({
-      title: '选择 Flow 批量导入文件 (.tsv / .txt)',
-      filters: [{ name: 'TSV/TXT', extensions: ['tsv', 'txt'] }],
-      properties: ['openFile']
-    });
-    if (res.canceled || res.filePaths.length === 0) {
-      return { imported: 0, accounts: loadConfig().accounts };
-    }
-    content = fs.readFileSync(res.filePaths[0], 'utf-8');
-  }
-
-  const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const cfg = loadConfig();
-  let imported = 0;
-  let skipped = 0;
-
-  for (const line of lines) {
-    const parts = line.includes('\t') ? line.split('\t') : line.split('|');
-    const name = (parts[0] || '').trim();
-    if (!name) continue;
-    const exportId = accountExport.readExportId(parts);
-    if (alreadyInPool(cfg.accounts, exportId)) {
-      skipped += 1;
-      continue;
-    }
-    // 兼容 2~4 列格式：备注 | CookieJSON 或 备注 | 分类 | 冷却 | CookieJSON
-    let cooldownHours = 24;
-    let cookiesJson = '';
-    if (parts.length >= 4) {
-      cooldownHours = Number((parts[2] || '').trim()) || 24;
-      cookiesJson = (parts[3] || '').trim();
-    } else if (parts.length === 3) {
-      const p1 = (parts[1] || '').trim();
-      const p2 = (parts[2] || '').trim();
-      if (p2.startsWith('[')) {
-        cooldownHours = Number(p1) || 24;
-        cookiesJson = p2;
-      } else {
-        cooldownHours = Number(p2) || 24;
-      }
-    } else if (parts.length === 2) {
-      const p1 = (parts[1] || '').trim();
-      if (p1.startsWith('[')) cookiesJson = p1;
-      else cooldownHours = Number(p1) || 24;
-    }
-
-    cfg.accounts.push({
-      id: `acc_${Date.now()}_${imported}`,
-      name,
-      proxy: '',
-      cooldownHours,
-      cooldownUntil: null,
-      loggedIn: Boolean(cookiesJson),
-      cookiesJson,
-      ...(exportId ? { importedFrom: exportId } : {})
-    });
-    imported += 1;
-  }
-
-  saveConfig(cfg);
-  return { imported, skipped, accounts: cfg.accounts };
+  return publicAccounts(cfg.accounts);
 });
 
 ipcMain.handle('flow:delete-account', (_, accountId) => {
   const cfg = loadConfig();
   cfg.accounts = cfg.accounts.filter((a) => a.id !== accountId);
   saveConfig(cfg);
-  return cfg.accounts;
+  return publicAccounts(cfg.accounts);
 });
 
 ipcMain.handle('flow:clear-cooldown', (_, accountId) => {
   const cfg = loadConfig();
   cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
   saveConfig(cfg);
-  return cfg.accounts;
+  return publicAccounts(cfg.accounts);
 });
 
 ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
@@ -1174,7 +1304,7 @@ ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours
     return next;
   });
   saveConfig(cfg);
-  return cfg.accounts;
+  return publicAccounts(cfg.accounts);
 });
 
 ipcMain.handle('flow:check-pool', async () => {
@@ -1194,7 +1324,7 @@ ipcMain.handle('flow:check-pool', async () => {
   });
   saveConfig(latest);
   sendToUI('flow:accounts-updated', latest.accounts);
-  return latest.accounts;
+  return publicAccounts(latest.accounts);
 });
 
 ipcMain.handle('flow:open-login', async (_, accountId) => {
@@ -1203,10 +1333,11 @@ ipcMain.handle('flow:open-login', async (_, accountId) => {
   const acc = cfg.accounts.find((a) => a.id === accountId);
   if (!acc) throw new Error('账号不存在');
   const res = await getFlowManager().openLoginWindow(acc, cfg.flowUrl);
+  helpLogin('flow', getFlowManager(), acc);
   // 标记为已打开过登录窗口
   cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
   saveConfig(cfg);
-  return { ...res, accounts: cfg.accounts };
+  return { ...res, accounts: publicAccounts(cfg.accounts) };
 });
 
 ipcMain.handle('flow:start-batch', async (_, { tasks, flowOutputCount }) => {
@@ -1302,65 +1433,21 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     };
     cfg[key].push(acc);
     saveConfig(cfg);
-    return cfg[key];
-  });
-
-  ipcMain.handle(`${engine}:import-tsv`, async () => {
-    const res = await showOpenDialogRemember({
-      title: '选择批量导入号池文件 (.tsv / .txt)',
-      filters: [{ name: 'TSV/TXT', extensions: ['tsv', 'txt'] }],
-      properties: ['openFile']
-    });
-    if (res.canceled || res.filePaths.length === 0) return { imported: 0, [key]: loadConfig()[key] };
-
-    const content = fs.readFileSync(res.filePaths[0], 'utf-8');
-    const lines = content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const cfg = loadConfig();
-    let imported = 0;
-    let skipped = 0;
-
-    for (const line of lines) {
-      const parts = line.includes('\t') ? line.split('\t') : line.split('|');
-      const name = (parts[0] || '').trim();
-      if (!name) continue;
-      const exportId = accountExport.readExportId(parts);
-      if (alreadyInPool(cfg[key], exportId)) {
-        skipped += 1;
-        continue;
-      }
-      const jsonCol = parts.find((p) => /^\s*[\[{]/.test(p || ''));
-      const cooldownHours = Number((parts[2] || '').trim()) || 24;
-      const cookiesJson = (jsonCol || parts[3] || '').trim();
-
-      cfg[key].push({
-        id: `${engine}_${Date.now()}_${imported}`,
-        name,
-        proxy: '',
-        cooldownHours,
-        cooldownUntil: null,
-        loggedIn: Boolean(cookiesJson),
-        cookiesJson,
-        ...(exportId ? { importedFrom: exportId } : {})
-      });
-      imported += 1;
-    }
-
-    saveConfig(cfg);
-    return { imported, skipped, [key]: cfg[key] };
+    return publicAccounts(cfg[key]);
   });
 
   ipcMain.handle(`${engine}:delete-account`, (_, accountId) => {
     const cfg = loadConfig();
     cfg[key] = cfg[key].filter((a) => a.id !== accountId);
     saveConfig(cfg);
-    return cfg[key];
+    return publicAccounts(cfg[key]);
   });
 
   ipcMain.handle(`${engine}:clear-cooldown`, (_, accountId) => {
     const cfg = loadConfig();
     cfg[key] = cfg[key].map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
     saveConfig(cfg);
-    return cfg[key];
+    return publicAccounts(cfg[key]);
   });
 
   ipcMain.handle(`${engine}:update-account`, (_, { id, name, cookiesJson, cooldownHours }) => {
@@ -1382,7 +1469,7 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
       return next;
     });
     saveConfig(cfg);
-    return cfg[key];
+    return publicAccounts(cfg[key]);
   });
 
   ipcMain.handle(`${engine}:export-accounts`, () => exportAccounts(engine, key, getManager));
@@ -1405,7 +1492,7 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     });
     saveConfig(latest);
     sendToUI(`${engine}:accounts-updated`, latest[key]);
-    return latest[key];
+    return publicAccounts(latest[key]);
   });
 
   ipcMain.handle(`${engine}:open-login`, async (_, accountId) => {
@@ -1414,11 +1501,12 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     const acc = cfg[key].find((a) => a.id === accountId);
     if (!acc) throw new Error(`${label} 账号不存在`);
     const res = await getManager().openLoginWindow(acc);
+    helpLogin(engine, getManager(), acc);
     const latest = loadConfig(); // 开窗口要好几秒，期间设置可能变了
     // Gemini 会自己检查有没有登录上，不能一开窗口就算已登录
     if (engine !== 'gemini') latest[key] = latest[key].map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
     saveConfig(latest);
-    return { ...res, [key]: latest[key] };
+    return { ...res, [key]: publicAccounts(latest[key]) };
   });
 
   ipcMain.handle(`${engine}:start-batch`, async (_, { tasks }) => {
@@ -1489,7 +1577,10 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
   });
 }
 
-registerImagePool({ engine: 'gpt', label: 'ChatGPT', key: 'gptAccounts', dirKey: 'gptDir', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, getManager: getGptManager, onImage: (payload) => sendToUI('gpt:image-ready', payload) });
+registerImagePool({ engine: 'gpt', label: 'ChatGPT', key: 'gptAccounts', dirKey: 'gptDir', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, getManager: getGptManager, onImage: (payload) => {
+  sendToUI('gpt:image-ready', payload);
+  maybeUpscale(payload);
+} });
 registerImagePool({ engine: 'gemini', label: 'Gemini', key: 'geminiAccounts', dirKey: 'geminiDir', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, getManager: getGeminiManager });
 
 ipcMain.handle('mcp:cancel-tasks', async (_, { type, ids }) => {

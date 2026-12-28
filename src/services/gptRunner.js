@@ -12,7 +12,8 @@ function sleep(ms) {
 }
 
 function getSafeFileName(str) {
-  return String(str).replace(/[\\/:*?"<>|]/g, '_').trim();
+  const name = String(str).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
+  return /^\.+$/.test(name) ? '_' : name; // 「..」会跑到上一级文件夹去
 }
 
 function getTodayDateStr() {
@@ -227,8 +228,13 @@ class GptAutomationManager {
     if (valid.length === 0) return;
 
     let attached = false;
-    const fileInput = page.locator('input[type="file"]').first();
-    if ((await fileInput.count()) > 0) {
+    // 网页上有好几个上传口，第一个可能是「拍照」（一次只收一张），所以先挑「添加照片」那个
+    let fileInput = null;
+    for (const sel of ['[multiple][accept="image/*"]:not([capture])', '[multiple]:not([capture])', ':not([capture])']) {
+      const found = page.locator(`input[type="file"]${sel}`).first();
+      if ((await found.count()) > 0) { fileInput = found; break; }
+    }
+    if (fileInput) {
       await fileInput.setInputFiles(valid);
       attached = true;
     } else {

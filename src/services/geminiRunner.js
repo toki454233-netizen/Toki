@@ -19,7 +19,12 @@ const QUERY = '[data-test-id="user-query"], user-query';
 const REPLY = '[data-test-id="model-response"], model-response';
 const PLUS = 'button[aria-label*="输入菜单"], button[aria-label*="input menu"], button[aria-label*="上传和工具"], button[aria-label*="上传"], button[aria-label*="Upload"], button[aria-label*="upload"]';
 const UPLOAD_ITEM = '[role="menuitem"][aria-label^="Upload files"], [role="menuitem"]:has-text("上传文件"), [data-test-id="local-images-files-uploader-button"]';
-const LIMIT_RE = /(图片|图像|出图|生图)[^。\n]{0,30}(上限|限额|次数已|用完)|(上限|限额)[^。\n]{0,30}(图片|图像|重置)|(reached|hit)[^.\n]{0,40}limit|can(?:'|’)t (?:create|generate) (?:any )?more images|limit (?:for|on) (?:image|creating)/i;
+const LIMIT_RE = /额度[^。\n]{0,20}(重置|恢复|用完|用尽|不足|已满)|(limit|quota)[^.\n]{0,20} resets?\b|(图片|图像|出图|生图)[^。\n]{0,30}(上限|限额|次数已|用完)|(上限|限额)[^。\n]{0,30}(图片|图像|重置)|(reached|hit)[^.\n]{0,40}limit|can(?:'|’)t (?:create|generate) (?:any )?more images|limit (?:for|on) (?:image|creating)/i;
+
+// 一个对话最多放多少条词：太长了 Gemini 容易漏看，剩下的另开一个对话
+const SET_MAX_ITEMS = 10;
+const SET_MAX_CHARS = 9000;
+const squash = (t) => String(t || '').replace(/\s+/g, '');
 
 const noRetry = (message) => Object.assign(new Error(message), { noRetry: true });
 
@@ -201,17 +206,60 @@ class GeminiAutomationManager extends GptAutomationManager {
     throw new Error('垫图没有上传成功，这条没有发送');
   }
 
-  async generateOne({ page, context, task, targetFile, account, stopped }) {
-    await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }); // 每条都是全新对话，防止串图
+  /** 和这条词同一组、用同一批垫图、还没开始画的词，放进同一个对话 */
+  collectSet(task) {
+    const key = (t) => JSON.stringify([t.groupLabel || '', t.refImagePaths || []]);
+    if (task.noRef || !(task.refImagePaths || []).length) return [task]; // 没有垫图的词互不相干，各开各的对话
+    const set = [task];
+    let chars = task.prompt.length;
+    for (const t of this.pendingTasks.slice(this.taskIndex)) {
+      if (t === task || t.noRef || key(t) !== key(task)) continue;
+      chars += t.prompt.length;
+      if (set.length >= SET_MAX_ITEMS || chars > SET_MAX_CHARS) break;
+      set.push(t);
+    }
+    return set;
+  }
+
+  /**
+   * 一套词共用一个对话：第一次传垫图、把整套词都发过去并说明「一条词出一张图」，画第 1 条；
+   * 后面的词只要说「画第几条」。Gemini 一次回复只出一张图，所以要一条一条催。
+   */
+  async generateOne(args) {
+    const { page, task } = args;
+    this.chats = this.chats || new WeakMap();
+    const chat = this.chats.get(page);
+    this.chats.delete(page); // 中途出错就不再用这个对话，下一条重新开
+    const no = chat ? chat.set.indexOf(task) + 1 : 0;
+    if (no > 0) {
+      const again = chat.drawn.has(task) ? '，换一个和前面不同的画面' : '';
+      await this.drawOne({ ...args, message: `继续，请只画【第 ${no} 条】描述词，出一张图${again}。` });
+      chat.drawn.add(task);
+      this.chats.set(page, chat);
+      return;
+    }
+    const set = this.collectSet(task);
+    let message = /^(请生成|Generate)/.test(task.prompt) ? task.prompt : `请生成一张图片：${task.prompt}`;
+    if (set.length > 1) {
+      message = `下面有 ${set.length} 条描述词。请根据我的描述词，一条词出一张图，每张都是独立的图片，不要拼图，不要合并。现在先画【第 1 条】，其余的等我说继续再画。\n\n`
+        + set.map((t, i) => `【第 ${i + 1} 条】\n${t.prompt}`).join('\n\n');
+      this.log('info', `这一套 ${set.length} 条词放在同一个 Gemini 对话里画，垫图只传一次`);
+    }
+    await this.drawOne({ ...args, message, fresh: true });
+    if (!task.noRef && (task.refImagePaths || []).length) this.chats.set(page, { set, drawn: new Set([task]) });
+  }
+
+  async drawOne({ page, context, task, targetFile, account, stopped, message, fresh = false }) {
+    if (fresh) await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }); // 新的一套用全新对话，防止串图
     if ((await this.readLoginState(page)) === 'invalid') throw new Error('GPT_NOT_LOGGED_IN');
     const editor = page.locator(EDITOR).first();
     await editor.waitFor({ state: 'visible', timeout: 25000 });
     await sleep(1000);
     if (stopped()) throw new Error('已停止');
-    await this.attachImages(page, task.refImagePaths);
+    if (fresh) await this.attachImages(page, task.refImagePaths);
 
-    const prompt = /^(请生成|Generate)/.test(task.prompt) ? task.prompt : `请生成一张图片：${task.prompt}`;
-    const squash = (t) => String(t || '').replace(/\s+/g, '');
+    const prompt = message;
+    const before = { asked: await page.locator(QUERY).count(), replies: await page.locator(REPLY).count() };
     let typed = false;
     for (let t = 0; t < 3 && !typed; t += 1) {
       await editor.click();
@@ -228,7 +276,7 @@ class GeminiAutomationManager extends GptAutomationManager {
     await send.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
     if (await send.isEnabled().catch(() => false)) await send.click();
     else await page.keyboard.press('Enter');
-    const started = await page.waitForFunction((sel) => document.querySelector(sel) || /\/app\/[\w-]{6,}/.test(location.pathname), `${QUERY}, ${REPLY}`, { timeout: 20000 }).then(() => true, () => false);
+    const started = await page.waitForFunction(({ q, r, n }) => document.querySelectorAll(q).length > n.asked || document.querySelectorAll(r).length > n.replies, { q: QUERY, r: REPLY, n: before }, { timeout: 20000 }).then(() => true, () => false);
     if (!started) {
       if (stopped()) throw new Error('已停止');
       const still = squash(await editor.innerText().catch(() => '')) === squash(prompt);
@@ -237,7 +285,7 @@ class GeminiAutomationManager extends GptAutomationManager {
     }
     this.log('info', `[${account.name}] 已确认开始生成，等待 Gemini 画图完成...`);
 
-    const image = await this.waitForImage(page, stopped);
+    const image = await this.waitForImage(page, stopped, before.replies);
     this.log('info', `[${account.name}] Gemini 已出图，正在保存原图...`);
     const buf = await this.fetchImage(page, context, image);
     if (!buf) throw noRetry('Gemini 已经出图，但没能下载下来（可在 Gemini 网页的历史对话里手动保存）');
@@ -247,16 +295,16 @@ class GeminiAutomationManager extends GptAutomationManager {
   }
 
   /** 等图出来；如果 Gemini 只回了文字，就把它说的话带回来 */
-  async waitForImage(page, stopped) {
+  async waitForImage(page, stopped, oldReplies = 0) {
     const start = Date.now();
     let textOnlySince = 0;
     let lastSrc = '';
     while (Date.now() - start < 240000) {
       if (stopped()) throw new Error('已停止');
       await sleep(2000);
-      const st = await page.evaluate(({ stopSel, replySel }) => {
+      const st = await page.evaluate(({ stopSel, replySel, old }) => {
         const replies = document.querySelectorAll(replySel);
-        const last = replies[replies.length - 1];
+        const last = replies.length > old ? replies[replies.length - 1] : null; // 新回复还没出现时，不能把上一张图当成这一张
         if (!last) return { text: '', img: null, busy: true };
         const imgs = [...last.querySelectorAll('img')].filter((im) => im.complete && im.naturalWidth >= 380 && im.naturalHeight >= 380);
         const im = imgs[imgs.length - 1];
@@ -268,7 +316,7 @@ class GeminiAutomationManager extends GptAutomationManager {
           img: im ? { src: im.currentSrc || im.src, w: im.naturalWidth, h: im.naturalHeight } : null,
           busy: waiting || [...document.querySelectorAll(stopSel)].some(visible)
         };
-      }, { stopSel: STOP, replySel: REPLY }).catch(() => null);
+      }, { stopSel: STOP, replySel: REPLY, old: oldReplies }).catch(() => null);
       if (!st) continue;
       // 连续两次看到同一张才算画完，免得存到还在变清晰的预览图
       const settled = st.img && st.img.src === lastSrc;
@@ -284,27 +332,32 @@ class GeminiAutomationManager extends GptAutomationManager {
   }
 
   async fetchImage(page, context, image) {
-    try {
-      const reply = page.locator(REPLY).last();
-      await reply.locator('img').last().hover({ force: true, timeout: 5000 }).catch(() => {});
-      let btn = reply.locator(DOWNLOAD).last();
-      const more = reply.locator('[data-test-id="image-overflow-menu-button"]').last();
-      await btn.or(more).last().waitFor({ state: 'attached', timeout: 4000 });
-      if ((await btn.count()) === 0) {
-        // 新版网页：下载收在图片右上角的「更多选项」里
-        await more.click({ force: true, timeout: 5000 });
-        btn = page.locator('[role="menuitem"]').filter({ hasText: /下载|download/i }).locator('visible=true').first();
-        await btn.waitFor({ state: 'visible', timeout: 5000 });
+    // 网页的下载键偶尔点了没反应，再点一次通常就好；都不行才存网页上的压缩图
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        const reply = page.locator(REPLY).last();
+        await reply.locator('img').last().hover({ force: true, timeout: 5000 }).catch(() => {});
+        let btn = reply.locator(DOWNLOAD).last();
+        const more = reply.locator('[data-test-id="image-overflow-menu-button"]').last();
+        await btn.or(more).last().waitFor({ state: 'attached', timeout: 4000 });
+        if ((await btn.count()) === 0) {
+          // 新版网页：下载收在图片右上角的「更多选项」里
+          await more.click({ force: true, timeout: 5000 });
+          btn = page.locator('[role="menuitem"]').filter({ hasText: /下载|download/i }).locator('visible=true').first();
+          await btn.waitFor({ state: 'visible', timeout: 5000 });
+        }
+        const [dl] = await Promise.all([
+          page.waitForEvent('download', { timeout: i === 0 ? 8000 : 20000 }),
+          btn.click({ force: true, timeout: 8000 })
+        ]);
+        const buf = fs.readFileSync(await dl.path());
+        if (isImage(buf)) return buf;
+      } catch {
+        await page.keyboard.press('Escape').catch(() => {}); // 关掉可能还开着的菜单
+        await sleep(800);
       }
-      const [dl] = await Promise.all([
-        page.waitForEvent('download', { timeout: 60000 }),
-        btn.click({ force: true, timeout: 8000 })
-      ]);
-      const buf = fs.readFileSync(await dl.path());
-      if (isImage(buf)) return buf;
-    } catch {
-      this.log('warn', '没能点到 Gemini 的下载按钮，改存网页上的图');
     }
+    this.log('warn', '没能点到 Gemini 的下载按钮，改存网页上的图');
     if (/^https:/.test(image.src)) {
       for (const url of new Set([originalUrl(image.src), image.src])) {
         try {

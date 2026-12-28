@@ -155,8 +155,10 @@ function renderSettings() {
   document.getElementById('gpt-concurrency').value = c.gptConcurrency || 4;
   document.getElementById('gemini-concurrency').value = c.geminiConcurrency || 2;
   document.getElementById('ws-engine').value = flowPageEngine();
+  document.getElementById('gpt-upscale-mode').value = c.gptAiUpscale || 'off';
   syncFlowPageButtons();
   refreshMcpCard();
+  window.flowAPI.getCloudInfo().then(showCloudInfo);
   window.flowAPI.mcpReady(); // 配置已加载，可以接 AI 软件的指令了
   document.querySelectorAll('.chk-show-browser-sync').forEach((el) => {
     el.checked = Boolean(c.showBrowser);
@@ -169,10 +171,7 @@ function renderSettings() {
   document.querySelectorAll('.cfg-flow-model-sync').forEach((el) => {
     el.value = c.flowModel || 'Nano Banana 2.1';
   });
-  const renameAuthor = document.getElementById('rename-author');
-  if (renameAuthor && !renameAuthor.dataset.userEdited) {
-    renameAuthor.value = c.assignee || '';
-  }
+  loadRenameSettings(c);
   document.getElementById('cfg-group-by-date').checked = c.groupByDate !== false;
   document.getElementById('cfg-flow-url').value = c.flowUrl || '';
   document.getElementById('cfg-output-dir').value = c.outputDir || '';
@@ -197,6 +196,10 @@ function cooldownNote(acc, short) {
   const day = ['今天', '明天', '后天'][days] || `${d.getMonth() + 1}月${d.getDate()}日`;
   const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   return `${short} 说额度不足，${acc.cooldownExact ? '' : '预计'}${day} ${time} 恢复`;
+}
+
+function accountSource(acc) {
+  return acc.cookiesJson ? 'Cookie 导入' : acc.loginEmail ? '账号导入' : '弹窗登录';
 }
 
 function getAccountBadge(acc) {
@@ -234,7 +237,7 @@ function renderAccounts() {
       <div class="acc-row-left">
         <span class="acc-row-name">${escapeHtml(acc.name)}</span>
         <span class="badge ${st.cls}">${st.text}</span>
-        <span class="acc-row-meta">已出 ${acc.generatedCount || 0} 张 · ${acc.cookiesJson ? 'Cookie 导入' : '弹窗登录'} · 冷却 ${acc.cooldownHours || 24}h</span>
+        <span class="acc-row-meta">已出 ${acc.generatedCount || 0} 张 · ${accountSource(acc)} · 冷却 ${acc.cooldownHours || 24}h</span>
       </div>
       <div class="acc-row-actions">
         <button class="btn small primary" data-act="login" title="打开登录窗口">登录</button>
@@ -273,7 +276,8 @@ function renderAccounts() {
 
 // 工作组编号：按创建先后自动递增、永久不变；保存子文件夹名 = 编号_组名（如 03_教堂倒膏油祷告）
 function nextGroupNum() {
-  return (state.builtinGroups || []).reduce((m, g) => Math.max(m, Number(g.num) || 0), 0) + 1;
+  // lastGroupNum：清空任务前用到的最大编号。接着往下排，免得新任务存进旧文件夹、被当成已经画过而跳过
+  return (state.builtinGroups || []).reduce((m, g) => Math.max(m, Number(g.num) || 0), Number(state.config?.lastGroupNum) || 0) + 1;
 }
 function formatGroupNum(g) {
   return String(Number(g && g.num) || 0).padStart(2, '0');
@@ -361,7 +365,7 @@ function renderGroups() {
         </div>
       </div>
       ${g.refError ? `<div class="grp-ref-error">${escapeHtml(g.refError)}（请更换底图后点重跑）</div>` : ''}
-      <div class="group-items ${g.open ? 'open' : ''}" id="items-${g.id}"></div>
+      <div class="group-items ${g.open ? 'open' : ''}" id="items-${escapeHtml(g.id)}"></div>
     `;
 
     card.querySelector('.grp-check').addEventListener('change', (e) => {
@@ -608,7 +612,7 @@ function renderGroups() {
           <button class="btn small secondary grp-toggle">展开词条</button>
         </div>
       </div>
-      <div class="group-items" id="items-${g.id}"></div>
+      <div class="group-items" id="items-${escapeHtml(g.id)}"></div>
     `;
 
     card.querySelector('.grp-check').addEventListener('change', (e) => {
@@ -772,6 +776,57 @@ document.getElementById('btn-new-builtin-group').addEventListener('click', () =>
   state.selectedGroupIds.add(next.id);
   schedulePersistBuiltinGroups();
   renderGroups();
+});
+
+// 清空已完成：没出图、失败、正在出的都留着；全部完成的组整组去掉，图片不动。出图过程中也能用
+document.getElementById('btn-clear-done-groups').addEventListener('click', async () => {
+  const isDone = (it) => it.status === 'done';
+  const all = [...state.builtinGroups, ...state.groups];
+  const count = all.flatMap((g) => g.items || []).filter(isDone).length;
+  if (count === 0) return showToast('没有已完成的任务');
+  if (!confirm(`清空 ${count} 条已完成的任务？\n\n没出图和失败的会留着，已经出好的图片不会删。清空后不能恢复。`)) return;
+  const lastGroupNum = nextGroupNum() - 1; // 组号接着往下排，不和已经用过的文件夹重复
+  const keep = (list) => list.filter((g) => {
+    const items = g.items || [];
+    if (!items.some(isDone)) return true;
+    g.items = items.filter((it) => !isDone(it));
+    if (g.items.length === 0) state.selectedGroupIds.delete(g.id);
+    return g.items.length > 0;
+  });
+  state.builtinGroups = keep(state.builtinGroups);
+  state.groups = keep(state.groups);
+  state.config.lastGroupNum = lastGroupNum;
+  renderGroups();
+  schedulePersistBuiltinGroups();
+  try {
+    await window.flowAPI.saveConfig({ lastGroupNum });
+  } catch (err) {
+    return showToast(`保存失败：${err.message}`, true);
+  }
+  showToast(`已清空 ${count} 条已完成的任务`);
+});
+
+// 清空全部：只删这一页的任务，不碰已经出好的图片
+document.getElementById('btn-clear-groups').addEventListener('click', async () => {
+  if (state.isRunning || state.geminiRunning) return showToast('正在出图，请先点「停止」，停下来后再清空', true);
+  const groups = [...state.builtinGroups, ...state.groups];
+  const items = groups.flatMap((g) => g.items || []);
+  if (items.length === 0 && groups.length <= 1) return showToast('现在没有任务，不用清空');
+  const undone = state.builtinGroups.flatMap((g) => g.items || []).filter((it) => it.status !== 'done').length;
+  if (!confirm(`清空全部 ${groups.length} 组、${items.length} 条任务？${undone ? `\n其中 ${undone} 条还没出图。` : ''}\n\n清空后不能恢复。已经出好的图片不会删。`)) return;
+  const lastGroupNum = nextGroupNum() - 1;
+  try {
+    await window.flowAPI.saveConfig({ builtinGroups: [], lastGroupNum });
+  } catch (err) {
+    return showToast(`清空失败：${err.message}`, true);
+  }
+  state.config.lastGroupNum = lastGroupNum;
+  state.builtinGroups = [];
+  state.groups = [];
+  state.selectedGroupIds.clear();
+  renderGroups(); // 会自动补一个空的工作组
+  schedulePersistBuiltinGroups();
+  showToast(`已清空 ${items.length} 条任务`);
 });
 
 async function importSpreadsheetIntoWorkspace(filePaths) {
@@ -1298,6 +1353,7 @@ function resetStuckRunning(engine) {
 }
 
 window.flowAPI.onStateChange((ev) => {
+  if (/login-(window-)?closed$/.test(ev.type)) nextBulkLogin(ev.accountId);
   if (ev.type === 'batch-finished') {
     finishFlowEngine('flow');
     document.getElementById('btn-lv-stop-flow').classList.add('hidden');
@@ -1469,13 +1525,13 @@ function parsePastedPrompts(rawText) {
 
 // ---------------- ChatGPT / Gemini 账号池渲染与操作 ----------------
 const WEB_POOLS = {
-  gpt: { key: 'gptAccounts', label: 'ChatGPT', short: 'GPT', prefix: '免费', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, empty: '暂无 ChatGPT 账号，可上方手动添加或点击右上角「导入 GPT 号池 (.tsv/.txt)」。' },
+  gpt: { key: 'gptAccounts', label: 'ChatGPT', short: 'GPT', prefix: '免费', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, empty: '暂无 ChatGPT 账号，可在上方手动添加，或点右上角「批量导入」。' },
   gemini: { key: 'geminiAccounts', label: 'Gemini', short: 'Gemini', prefix: 'Gemini', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, empty: '暂无 Gemini 账号。点上方「+ 添加」，再点账号右边的「登录」，用谷歌账号登录一次就会记住。' }
 };
 
-document.querySelectorAll('.pool-tab').forEach((btn) => {
+document.querySelectorAll('.pool-tab[data-pool]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('.pool-tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.pool-tab[data-pool]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     const target = btn.dataset.pool;
     document.getElementById('pool-panel-flow').classList.toggle('hidden', target !== 'flow');
@@ -1506,7 +1562,7 @@ function renderWebPool(engine) {
       <div class="acc-row-left">
         <span class="acc-row-name">${escapeHtml(acc.name)}</span>
         <span class="badge ${st.cls}">${st.text}</span>
-        <span class="acc-row-meta" title="${escapeHtml(st.isCool ? acc.cooldownReason || '' : '')}">已出 ${acc.generatedCount || 0} 张 · ${acc.cookiesJson ? 'Cookie 导入' : '弹窗登录'} · ${escapeHtml(st.isCool ? cooldownNote(acc, pool.short) : `冷却 ${acc.cooldownHours || 24}h`)}</span>
+        <span class="acc-row-meta" title="${escapeHtml(st.isCool ? acc.cooldownReason || '' : '')}">已出 ${acc.generatedCount || 0} 张 · ${accountSource(acc)} · ${escapeHtml(st.isCool ? cooldownNote(acc, pool.short) : `冷却 ${acc.cooldownHours || 24}h`)}</span>
       </div>
       <div class="acc-row-actions">
         <button class="btn small primary" data-act="login" title="打开登录窗口">登录</button>
@@ -1624,12 +1680,6 @@ window.flowAPI.onExportProgress(({ engine, done, total }) => {
 });
 document.getElementById('btn-export-flow-pool').addEventListener('click', () => exportPool('flow', 'Flow', () => window.flowAPI.exportFlowAccounts()));
 
-function tellImported(res, label) {
-  const skip = res.skipped > 0 ? `跳过 ${res.skipped} 个已经在号池里的` : '';
-  if (res.imported > 0) alert(`成功导入 ${res.imported} 个 ${label} 账号！${skip ? `（${skip}）` : ''}`);
-  else if (skip) alert(`没有新账号可导入，${skip}。`);
-}
-
 for (const [engine, pool] of Object.entries(WEB_POOLS)) {
   const $ = (id) => document.getElementById(id);
 
@@ -1673,13 +1723,6 @@ for (const [engine, pool] of Object.entries(WEB_POOLS)) {
     $(`${engine}-acc-cookie`).value = '';
     renderWebPool(engine);
     showToast(`已添加 ${pool.short} 账号：${name}`);
-  });
-
-  $(`btn-import-${engine}-tsv`).addEventListener('click', async () => {
-    const res = await window.flowAPI.imagePool(engine, 'import-tsv');
-    state.config[pool.key] = res[pool.key];
-    renderWebPool(engine);
-    tellImported(res, pool.label);
   });
 
   $(`${engine}-concurrency`).addEventListener('change', async (e) => {
@@ -3440,118 +3483,344 @@ document.getElementById('btn-save-theme').addEventListener('click', async () => 
 });
 
 // ---------------- 图片批量重命名逻辑 ----------------
-let renameFiles = [];
-let renameTargetDir = '';
+// 名字怎么拼在 renameRules.js 里，这里只管界面
+const RENAME_PREVIEW_MAX = 300;
+const RENAME_DEFAULT_PRESETS = [
+  { name: '日期-类型-名字-编号', template: RenameRules.DEFAULT_TEMPLATE },
+  { name: '文件夹名不变', template: '{原名}' }
+];
+const renameEl = (id) => document.getElementById(`rename-${id}`);
+let renameFound = { files: [], folders: [], taken: {}, folderTaken: {}, truncated: false };
+let renameRoots = [];
+let renamePresets = [];
+let renameLoaded = false;
+let renameSaveTimer = null;
+let renameBusy = false;
+let renameScanId = 0;
 
-function getFormattedToday(fmt) {
-  if (fmt === 'none') return '';
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  if (fmt === 'YYYYMMDD') return `${y}${m}${day}`;
-  if (fmt === 'MM-DD') return `${m}-${day}`;
-  return `${y}-${m}-${day}`;
+function readRenameOpts() {
+  return {
+    template: renameEl('template').value,
+    dateFmt: renameEl('date-fmt').value,
+    type: renameEl('type').value,
+    author: renameEl('author').value,
+    start: Math.max(0, Math.floor(Number(renameEl('start-num').value)) || 0),
+    pad: Number(renameEl('pad').value) || 2
+  };
 }
 
-function buildRenamePlan() {
-  const dateFmt = document.getElementById('rename-date-fmt').value;
-  const author = document.getElementById('rename-author').value.trim().replace(/[\\/:*?"<>|]/g, '_');
-  const startNum = Math.max(0, Number(document.getElementById('rename-start-num').value) || 1);
-  const pad = Number(document.getElementById('rename-pad').value) || 3;
-  const keepOrig = document.getElementById('rename-keep-orig').checked;
-  const datePart = getFormattedToday(dateFmt);
+function writeRenameOpts(o) {
+  if (typeof o.template === 'string') renameEl('template').value = o.template;
+  if (o.dateFmt) renameEl('date-fmt').value = o.dateFmt;
+  if (typeof o.type === 'string') renameEl('type').value = o.type;
+  if (typeof o.author === 'string') renameEl('author').value = o.author;
+  if (Number.isFinite(o.start)) renameEl('start-num').value = String(o.start);
+  if (o.pad) renameEl('pad').value = String(o.pad);
+}
 
-  return renameFiles.map((f, idx) => {
-    const dotIdx = f.name.lastIndexOf('.');
-    const base = dotIdx > 0 ? f.name.slice(0, dotIdx) : f.name;
-    const ext = dotIdx > 0 ? f.name.slice(dotIdx) : '.png';
-    const seqStr = pad > 1 ? String(startNum + idx).padStart(pad, '0') : String(startNum + idx);
-    const parts = [datePart, author, seqStr].filter(Boolean);
-    if (keepOrig) parts.push(base);
-    const newName = `${parts.join('_')}${ext}`;
-    const dir = f.path.slice(0, f.path.length - f.name.length);
-    return { oldPath: f.path, oldName: f.name, newName, newPath: `${dir}${newName}` };
+function loadRenameSettings(c) {
+  if (renameLoaded) return; // 设置会被反复载入，别把正在填的内容冲掉
+  renameLoaded = true;
+  const saved = RenameRules.upgradeSettings(c.renameSettings);
+  [...renameEl('date-fmt').options].forEach((o) => { o.textContent = RenameRules.formatDate(o.value); });
+  renameEl('date-fmt').value = 'YYYYMMDD';
+  writeRenameOpts({ template: RenameRules.DEFAULT_TEMPLATE, author: c.assignee || '', ...saved });
+  const defaults = RENAME_DEFAULT_PRESETS.map((p) => ({ ...p }));
+  renamePresets = saved.version === 2 ? saved.presets || [] : [...defaults, ...(saved.presets || [])];
+  renderRenamePreview();
+  refreshRenameUndo();
+}
+
+function saveRenameSettings() {
+  clearTimeout(renameSaveTimer);
+  renameSaveTimer = setTimeout(() => {
+    const renameSettings = { version: 2, ...readRenameOpts(), presets: renamePresets };
+    if (state.config) state.config.renameSettings = renameSettings;
+    window.flowAPI.saveConfig({ renameSettings }).catch((e) => showToast(`命名格式没存上：${e.message}`, true));
+  }, 600);
+}
+
+function onRenameOptsChanged() {
+  renderRenamePreview();
+  saveRenameSettings();
+}
+
+function renderRenamePresets(opts) {
+  const box = renameEl('presets');
+  box.innerHTML = '';
+  renamePresets.forEach((p) => {
+    const chip = document.createElement('span');
+    chip.className = `rename-chip${p.template === opts.template ? ' active' : ''}`;
+    chip.title = p.template;
+    const label = document.createElement('span');
+    label.textContent = p.name;
+    const del = document.createElement('button');
+    del.className = 'rename-chip-del';
+    del.textContent = '×';
+    del.title = '删掉这个常用格式';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      renamePresets = renamePresets.filter((x) => x !== p);
+      onRenameOptsChanged();
+    });
+    chip.append(label, del);
+    chip.addEventListener('click', () => {
+      writeRenameOpts(p);
+      onRenameOptsChanged();
+    });
+    box.appendChild(chip);
   });
+}
+
+const buildRenamePlan = () => RenameRules.buildPlan(renameFound, readRenameOpts());
+
+const renameNorm = (p) => `${String(p || '').replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()}/`;
+
+function isInRenameOutputDir(plan) {
+  const out = state.config?.outputDir;
+  if (!out) return false;
+  return [...plan.folders, ...plan.files].some((x) => x.newPath !== x.oldPath && renameNorm(x.oldPath).startsWith(renameNorm(out)));
+}
+
+/** 出图任务里正绑着的底图，改名后就找不到了 */
+function countRenamedRefs(plan) {
+  const refs = [...Object.values(state.config?.groupRefMap || {}), ...(state.builtinGroups || []).flatMap((g) => g.refImagePaths || [])];
+  const changed = (x) => x.newPath !== x.oldPath;
+  const files = new Set(plan.files.filter(changed).map((x) => renameNorm(x.oldPath)));
+  const dirs = plan.folders.filter(changed).map((x) => renameNorm(x.oldPath));
+  return new Set(refs.filter((r) => typeof r === 'string').map(renameNorm).filter((r) => files.has(r) || dirs.some((d) => r.startsWith(d)))).size;
+}
+
+function renameNewHtml(item) {
+  const same = item.newPath === item.oldPath;
+  const cls = item.problem ? 'bad' : same ? 'same' : '';
+  const note = item.problem ? `（${item.problem}）` : item.keep ? '（系统或 Toki 在用，保留原名）' : same ? '（不变）' : '';
+  return `<span class="rename-new ${cls}" title="${escapeHtml(item.newName)}">${escapeHtml(item.newName)}${note}</span>`;
 }
 
 function renderRenamePreview() {
-  const list = document.getElementById('rename-preview-list');
-  const summary = document.getElementById('rename-summary');
-  if (renameFiles.length === 0) {
-    summary.textContent = renameTargetDir ? '当前目录下没有找到 PNG/JPG/WEBP 图片' : '请先选择或拖入需要重命名的图片文件夹';
-    list.innerHTML = '<div class="muted" style="padding:16px;text-align:center;">暂无可重命名的图片</div>';
+  const list = renameEl('preview-list');
+  const summary = renameEl('summary');
+  const opts = readRenameOpts();
+  const plan = buildRenamePlan();
+  const { folders, files } = plan;
+  renderRenamePresets(opts);
+  document.querySelectorAll('[data-rename-token]').forEach((el) => {
+    el.classList.toggle('hidden', !opts.template.includes(`{${el.dataset.renameToken}}`));
+  });
+  renameEl('warn').classList.toggle('hidden', !isInRenameOutputDir(plan));
+  const refs = countRenamedRefs(plan);
+  renameEl('ref-warn').classList.toggle('hidden', !refs);
+  renameEl('ref-warn').textContent = refs ? `其中 ${refs} 张是出图任务里正在用的底图，改名后要重新选底图。` : '';
+  document.getElementById('btn-rename-apply').disabled = renameBusy || Boolean(plan.error) || plan.problems > 0 || plan.changed === 0;
+  list.innerHTML = '';
+
+  if (plan.error) {
+    summary.textContent = plan.error;
     return;
   }
-  const plan = buildRenamePlan();
-  summary.textContent = `已扫描 ${plan.length} 张图片，预览如下（点右上角「批量重命名」生效）：`;
-  list.innerHTML = '';
-  plan.forEach((item) => {
+  if (folders.length + files.length === 0) {
+    summary.textContent = renameRoots.length ? '这里没有找到能改名的文件夹或图片' : '还没有要改的文件夹或图片';
+    return;
+  }
+  let text = plan.changed ? '会改名：' : '名字都已经是这样了：';
+  text += [folders.length ? `${folders.length} 个文件夹` : '', files.length ? `${files.length} 张图片` : ''].filter(Boolean).join('、');
+  if (plan.problems) {
+    text += `。有 ${plan.problems} 个名字有问题（标红的），改好才能继续`;
+    if ([...folders, ...files].some((x) => x.problem === '已经有这个名字了')) text += '；把「编号从」调大就能避开';
+  }
+  if (renameFound.truncated) text += '。文件太多或层数太深，只读了一部分，建议分开改';
+  summary.textContent = text;
+
+  // 有问题的先显示，免得排在后面看不到
+  const badFirst = (a, b) => Boolean(b.problem) - Boolean(a.problem);
+  const folderOf = new Map(folders.map((x) => [x.oldPath, x]));
+  const withImages = new Set(files.map((x) => x.dir));
+  const rows = [
+    ...folders.filter((x) => x.problem || !withImages.has(x.oldPath)).sort(badFirst).map((folder) => ({ folder })),
+    ...[...files].sort(badFirst).map((image) => ({ image }))
+  ];
+  const frag = document.createDocumentFragment();
+  const addFolder = (item, name, dir) => {
+    const head = document.createElement('div');
+    head.className = 'rename-folder';
+    head.title = dir;
+    head.innerHTML = item ? `📁 ${escapeHtml(item.oldName)} → ${renameNewHtml(item)}` : `📁 ${escapeHtml(name)}`;
+    frag.appendChild(head);
+  };
+  let lastDir = null;
+  rows.slice(0, RENAME_PREVIEW_MAX).forEach(({ folder, image }) => {
+    if (folder) {
+      addFolder(folder, '', folder.oldPath);
+      return;
+    }
+    if (image.dir !== lastDir) {
+      lastDir = image.dir;
+      addFolder(folderOf.get(image.dir), image.folder, image.dir);
+    }
     const row = document.createElement('div');
     row.className = 'task-row';
     row.innerHTML = `
-      <img src="${escapeHtml(toFileUrl(item.oldPath))}?t=${Date.now()}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;" />
-      <span class="task-prompt" title="${escapeHtml(item.oldName)}">${escapeHtml(item.oldName)}</span>
+      <img loading="lazy" src="${escapeHtml(toFileUrl(image.oldPath))}?t=${image.mtime}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;" />
+      <span class="task-prompt" title="${escapeHtml(image.oldName)}">${escapeHtml(image.oldName)}</span>
       <span style="color:var(--muted);flex-shrink:0;">→</span>
-      <span class="task-seq" style="width:240px;color:var(--success);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(item.newName)}">${escapeHtml(item.newName)}</span>
+      ${renameNewHtml(image)}
     `;
-    list.appendChild(row);
+    frag.appendChild(row);
   });
+  if (rows.length > RENAME_PREVIEW_MAX) {
+    const more = document.createElement('div');
+    more.className = 'rename-folder';
+    more.textContent = `还有 ${rows.length - RENAME_PREVIEW_MAX} 个没有列出来，也会一起改`;
+    frag.appendChild(more);
+  }
+  list.appendChild(frag);
 }
 
-async function loadRenameDir(dirPath) {
-  if (!dirPath) return;
-  renameTargetDir = dirPath;
-  document.getElementById('rename-dir-input').value = dirPath;
-  renameFiles = await window.flowAPI.scanRefImages(dirPath);
+async function loadRenameRoots(roots) {
+  if (!roots || roots.length === 0) return;
+  const id = ++renameScanId;
+  const res = await window.flowAPI.scanRename(roots);
+  if (id !== renameScanId) return; // 又选了别的文件夹，旧结果不要
+  renameRoots = roots;
+  renameFound = res;
+  renameEl('dir-input').value = roots.length > 1 ? `已选 ${roots.length} 项：${roots.join('；')}` : roots[0];
+  renameEl('dir-input').title = roots.slice(0, 30).join('\n');
   renderRenamePreview();
+}
+
+async function refreshRenameUndo() {
+  const n = await window.flowAPI.renameUndoCount().catch(() => 0);
+  document.getElementById('btn-rename-undo').disabled = renameBusy || !n;
 }
 
 document.getElementById('btn-rename-pick-dir').addEventListener('click', async () => {
-  const dir = await window.flowAPI.selectDir('选择需要批量重命名的图片文件夹');
-  if (dir) await loadRenameDir(dir);
+  await loadRenameRoots(await window.flowAPI.selectRename('dirs'));
 });
 
-document.getElementById('btn-rename-use-output').addEventListener('click', async () => {
-  if (state.config?.outputDir) await loadRenameDir(state.config.outputDir);
+document.getElementById('btn-rename-pick-files').addEventListener('click', async () => {
+  await loadRenameRoots(await window.flowAPI.selectRename('images'));
 });
 
 document.getElementById('btn-rename-open-dir').addEventListener('click', () => {
-  const dir = renameTargetDir || state.config?.outputDir;
+  const first = renameRoots[0];
+  // 选的是图片时打开它所在的文件夹
+  const dir = renameFound.files.find((f) => f.path === first)?.dir || first || state.config?.outputDir;
   if (dir) window.flowAPI.openPath(dir);
 });
 
-document.getElementById('rename-author').addEventListener('input', (e) => {
-  e.target.dataset.userEdited = '1';
-  renderRenamePreview();
-});
-['rename-date-fmt', 'rename-start-num', 'rename-pad', 'rename-keep-orig'].forEach((id) => {
-  document.getElementById(id).addEventListener('change', renderRenamePreview);
-  document.getElementById(id).addEventListener('input', renderRenamePreview);
+RenameRules.TOKENS.forEach((name) => {
+  const btn = document.createElement('button');
+  btn.className = 'rename-chip';
+  btn.textContent = name;
+  btn.addEventListener('click', () => {
+    const input = renameEl('template');
+    const token = `{${name}}`;
+    let start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    // 光标落在某个 {…} 中间时，挪到它后面再插，免得拆坏
+    const open = input.value.lastIndexOf('{', start - 1);
+    const close = open >= 0 ? input.value.indexOf('}', open) : -1;
+    if (start === end && open >= 0 && close >= start) start = close + 1;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(Math.max(start, end));
+    // 紧挨着另一项时自动补一个横杠
+    const left = before.endsWith('}') ? '-' : '';
+    const right = after.startsWith('{') ? '-' : '';
+    input.value = before + left + token + right + after;
+    const pos = (before + left + token).length;
+    input.focus();
+    input.setSelectionRange(pos, pos);
+    onRenameOptsChanged();
+  });
+  renameEl('tokens').appendChild(btn);
 });
 
-bindRefDropZone(document.getElementById('rename-drop-card'), async (filePaths) => {
-  if (filePaths.length === 0) return;
-  const first = filePaths[0];
-  const dir = first.replace(/[\\/][^\\/]+$/, '');
-  await loadRenameDir(dir);
-  showToast(`已载入文件夹：${dir}`);
+['template', 'date-fmt', 'type', 'author', 'start-num', 'pad'].forEach((id) => {
+  renameEl(id).addEventListener('input', onRenameOptsChanged);
+});
+document.getElementById('btn-rename-save-preset').addEventListener('click', () => {
+  const { error } = buildRenamePlan();
+  if (error) return showToast(error, true);
+  const input = renameEl('preset-name');
+  input.classList.remove('hidden');
+  input.value = '';
+  input.focus();
+});
+renameEl('preset-name').addEventListener('keydown', (e) => {
+  if (e.isComposing) return; // 中文输入法选字时的回车不算
+  const input = e.target;
+  if (e.key === 'Escape') input.classList.add('hidden');
+  if (e.key !== 'Enter') return;
+  const name = input.value.trim();
+  if (!name) return;
+  const preset = { name, ...readRenameOpts() };
+  const at = renamePresets.findIndex((p) => p.name === name);
+  if (at >= 0) renamePresets[at] = preset;
+  else renamePresets.push(preset);
+  input.classList.add('hidden');
+  onRenameOptsChanged();
+  showToast(`已存为常用：${name}`);
 });
 
-document.getElementById('btn-rename-apply').addEventListener('click', async () => {
-  if (renameFiles.length === 0) {
-    showToast('当前没有可重命名的图片！', true);
-    return;
+(() => {
+  const card = document.getElementById('rename-drop-card');
+  const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
+  card.addEventListener('dragover', (e) => { stop(e); card.classList.add('drag-over'); });
+  card.addEventListener('dragleave', (e) => { stop(e); card.classList.remove('drag-over'); });
+  card.addEventListener('drop', async (e) => {
+    stop(e);
+    card.classList.remove('drag-over');
+    const paths = Array.from(e.dataTransfer?.files || []).map((f) => window.flowAPI.getFilePath(f)).filter(Boolean);
+    await loadRenameRoots(paths);
+  });
+})();
+
+// 改名后路径变了，已选的文件夹和图片跟着换成新路径
+function followRenamed(moved) {
+  const map = new Map(moved.map((m) => [m.from.toLowerCase(), m.to]));
+  const dirs = moved.filter((m) => m.folder);
+  renameRoots = renameRoots.map((r) => {
+    const next = map.get(r.toLowerCase()) || r;
+    const d = dirs.find((m) => renameNorm(next).startsWith(renameNorm(m.from)));
+    return d ? d.to + next.slice(d.from.length) : next;
+  });
+}
+
+async function runRenameAction(action) {
+  if (renameBusy) return;
+  renameBusy = true;
+  document.getElementById('btn-rename-apply').disabled = true;
+  document.getElementById('btn-rename-undo').disabled = true;
+  try {
+    await action();
+  } catch (e) {
+    showToast(`没改成：${e.message}`, true);
+  } finally {
+    renameBusy = false;
+    await loadRenameRoots(renameRoots).catch(() => {});
+    renderRenamePreview();
+    await refreshRenameUndo();
   }
+}
+
+document.getElementById('btn-rename-apply').addEventListener('click', () => runRenameAction(async () => {
   const plan = buildRenamePlan();
-  const res = await window.flowAPI.batchRenameFiles(plan.map((p) => ({ oldPath: p.oldPath, newPath: p.newPath })));
-  if (res.errors && res.errors.length > 0) {
-    showToast(`重命名完成 ${res.renamed} 张，${res.errors.length} 张出错`, true);
-  } else {
-    showToast(`成功批量重命名 ${res.renamed} 张图片！`);
-  }
-  if (renameTargetDir) await loadRenameDir(renameTargetDir);
-});
+  if (plan.error || plan.problems || !plan.changed) return;
+  if (isInRenameOutputDir(plan) && !confirm(`这是 Toki 的输出目录，会改名 ${plan.changed} 个文件或文件夹。\n\n改名后再跑同一批词，可能会重画并消耗额度。继续吗？`)) return;
+  const pick = (p) => ({ oldPath: p.oldPath, newPath: p.newPath });
+  const res = await window.flowAPI.batchRenameFiles({ files: plan.files.map(pick), folders: plan.folders.map(pick) });
+  followRenamed(res.moved);
+  if (res.errors.length) showToast(`改好 ${res.renamed} 个，${res.errors.length} 个没成功。${res.errors[0]}`, true);
+  else showToast(`改好 ${res.renamed} 个`);
+}));
+
+document.getElementById('btn-rename-undo').addEventListener('click', () => runRenameAction(async () => {
+  const res = await window.flowAPI.undoRename();
+  followRenamed(res.moved);
+  if (res.errors.length) showToast(`改回 ${res.restored} 个，${res.errors.length} 个没成功。${res.errors[0]}`, true);
+  else showToast(`已把 ${res.restored} 个改回原来的名字`);
+}));
 
 // ---------------- 图片批量调色逻辑 ----------------
 let colorFiles = [];
@@ -3893,34 +4162,161 @@ async function applyColorToAllFiles() {
 document.getElementById('btn-color-apply').addEventListener('click', applyColorToAllFiles);
 document.getElementById('btn-color-apply-inline').addEventListener('click', applyColorToAllFiles);
 
-// Flow Cookie 批量导入
-document.getElementById('btn-import-flow-modal').addEventListener('click', () => {
-  document.getElementById('flow-cookie-modal').classList.remove('hidden');
-});
+// ---------------- 批量导入账号 ----------------
+const BULK_POOLS = {
+  flow: { key: 'accounts', label: 'Flow', render: () => renderAccounts(), site: '谷歌', openLogin: (id) => window.flowAPI.openLoginWindow(id) },
+  gemini: { key: 'geminiAccounts', label: 'Gemini', render: () => renderWebPool('gemini'), site: '谷歌', openLogin: (id) => window.flowAPI.imagePool('gemini', 'open-login', id) },
+  gpt: { key: 'gptAccounts', label: 'ChatGPT', render: () => renderWebPool('gpt'), site: 'ChatGPT', openLogin: (id) => window.flowAPI.imagePool('gpt', 'open-login', id) }
+};
+const bulkImport = { engine: 'flow', mode: 'login' };
+let bulkLogin = null; // 正在逐个登录：{ engine, ids, at }
+const cleanError = (e) => String(e.message || e).replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
 
-document.getElementById('btn-close-flow-cookie').addEventListener('click', () => {
-  document.getElementById('flow-cookie-modal').classList.add('hidden');
-});
+function renderBulkImport() {
+  const { engine, mode } = bulkImport;
+  document.getElementById('bulk-title').textContent = `批量导入 ${BULK_POOLS[engine].label} 账号`;
+  document.querySelectorAll('[data-bulk-mode]').forEach((b) => b.classList.toggle('active', b.dataset.bulkMode === mode));
+  document.getElementById('bulk-tip').textContent = mode === 'login'
+    ? `每行一个账号：邮箱----密码（用逗号、竖线、空格或表格两列隔开也行）。\n导入后每个号要登录一次：Toki 会自动填好邮箱和密码，「下一步」和验证码由你来点。密码加密存在这台电脑上。`
+    : '每行一个账号：备注 | Cookie，也可以只贴 Cookie。Cookie 插件导出的整段内容、Toki「导出账号」的文件都能直接用。\n导入后不用再登录；Cookie 过期了才需要重新登录。';
+  document.getElementById('bulk-text').placeholder = mode === 'login'
+    ? 'name01@example.com----密码\nname02@example.com----密码'
+    : `${BULK_POOLS[engine].label}-01 | [{"name":"...","value":"...","domain":"..."}]\n${BULK_POOLS[engine].label}-02 | [{"name":"...","value":"...","domain":"..."}]`;
+}
 
-document.getElementById('btn-confirm-flow-cookie').addEventListener('click', async () => {
-  const raw = document.getElementById('flow-cookie-textarea').value.trim();
-  if (!raw) {
-    alert('请先粘贴账号和 Cookie JSON 内容！');
-    return;
+function closeBulkImport() {
+  document.getElementById('bulk-text').value = ''; // 里面可能有密码
+  document.getElementById('bulk-import-modal').classList.add('hidden');
+}
+
+document.querySelectorAll('[data-bulk-import]').forEach((btn) => btn.addEventListener('click', () => {
+  bulkImport.engine = btn.dataset.bulkImport;
+  renderBulkImport();
+  document.getElementById('bulk-import-modal').classList.remove('hidden');
+  document.getElementById('bulk-text').focus();
+}));
+document.querySelectorAll('[data-bulk-mode]').forEach((btn) => btn.addEventListener('click', () => {
+  bulkImport.mode = btn.dataset.bulkMode;
+  renderBulkImport();
+}));
+document.getElementById('btn-bulk-close').addEventListener('click', closeBulkImport);
+
+async function runBulkImport(fromFile) {
+  const { engine, mode } = bulkImport;
+  const pool = BULK_POOLS[engine];
+  const text = document.getElementById('bulk-text').value;
+  if (!fromFile && !text.trim()) return showToast('请先把账号粘贴进来', true);
+  const buttons = ['btn-bulk-file', 'btn-bulk-ok'].map((id) => document.getElementById(id));
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    const res = await window.flowAPI.bulkImport({ engine, mode, text: fromFile ? '' : text, fromFile });
+    if (res.canceled) return;
+    state.config[pool.key] = res.accounts;
+    pool.render();
+    const lines = [res.imported ? `成功导入 ${res.imported} 个 ${pool.label} 账号。` : '没有导入新账号。'];
+    if (res.skipped) lines.push(`跳过 ${res.skipped} 个已经在号池里的。`);
+    if (res.bad.length) lines.push(`${res.bad.length} 行看不懂，没有导入：${res.bad.slice(0, 10).join('、')}${res.bad.length > 10 ? ' 等' : ''}。`);
+    if (res.noLogin && res.noLogin.length) lines.push(`${res.noLogin.length} 个的 Cookie 不完整或是空的，要点「登录」登录一次：${res.noLogin.slice(0, 10).join('、')}${res.noLogin.length > 10 ? ' 等' : ''}。`);
+    if (res.passwordNotSaved) lines.push('这台电脑不能加密保存，所以密码没有存，登录时要自己输入。');
+    if (!res.imported) return alert(lines.join('\n')); // 窗口留着，方便改了再试
+    closeBulkImport();
+    if (mode === 'cookie') return alert(lines.join('\n'));
+    lines.push('', '现在开始逐个登录吗？登录好一个就关掉那个窗口，会自动打开下一个。');
+    if (confirm(lines.join('\n'))) startBulkLogin(engine, res.ids);
+  } catch (e) {
+    showToast(cleanError(e), true);
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
   }
-  const res = await window.flowAPI.importFlowCookies(raw);
-  state.config.accounts = res.accounts;
-  renderAccounts();
-  document.getElementById('flow-cookie-textarea').value = '';
-  document.getElementById('flow-cookie-modal').classList.add('hidden');
-  tellImported(res, 'Flow');
-});
+}
+document.getElementById('btn-bulk-ok').addEventListener('click', () => runBulkImport(false));
+document.getElementById('btn-bulk-file').addEventListener('click', () => runBulkImport(true));
 
-document.getElementById('btn-import-flow-file').addEventListener('click', async () => {
-  const res = await window.flowAPI.importFlowCookies('');
-  state.config.accounts = res.accounts;
-  renderAccounts();
-  tellImported(res, 'Flow');
+// 逐个登录：关掉一个窗口，就打开下一个
+function renderLoginQueue() {
+  document.querySelectorAll('[data-login-queue]').forEach((box) => {
+    const on = bulkLogin && bulkLogin.engine === box.dataset.loginQueue;
+    box.classList.toggle('hidden', !on);
+    box.innerHTML = '';
+    if (!on) return;
+    const acc = (state.config[BULK_POOLS[bulkLogin.engine].key] || []).find((a) => a.id === bulkLogin.ids[bulkLogin.at]);
+    const text = document.createElement('span');
+    text.textContent = `正在逐个登录 ${bulkLogin.at + 1} / ${bulkLogin.ids.length}：${acc ? acc.name : ''}。登录好就关掉那个窗口，会自动打开下一个。`;
+    const stop = document.createElement('button');
+    stop.className = 'btn small secondary';
+    stop.textContent = '停止';
+    stop.addEventListener('click', () => { bulkLogin = null; renderLoginQueue(); });
+    box.append(text, stop);
+  });
+}
+
+function startBulkLogin(engine, ids) {
+  bulkLogin = { engine, ids, at: 0 };
+  openBulkLogin();
+}
+
+async function openBulkLogin() {
+  const job = bulkLogin;
+  if (!job) return;
+  const pool = BULK_POOLS[job.engine];
+  // 中途被删掉的账号跳过
+  while (job.at < job.ids.length && !(state.config[pool.key] || []).some((a) => a.id === job.ids[job.at])) job.at += 1;
+  if (job.at >= job.ids.length) {
+    bulkLogin = null;
+    renderLoginQueue();
+    return showToast('都登录过一遍了，点「检测状态」可以核对有没有登录上');
+  }
+  renderLoginQueue();
+  try {
+    const res = await pool.openLogin(job.ids[job.at]);
+    state.config[pool.key] = res[pool.key];
+    pool.render();
+  } catch (e) {
+    const id = job.ids[job.at];
+    await new Promise((r) => setTimeout(r, 500));
+    if (bulkLogin !== job || job.closed === id) return; // 只是用户在网页打开前就关了窗口，会接着开下一个
+    bulkLogin = null;
+    renderLoginQueue();
+    showToast(`打开登录窗口失败，已停止逐个登录：${cleanError(e)}`, true);
+  }
+}
+
+function nextBulkLogin(closedId) {
+  const job = bulkLogin;
+  if (!job || job.ids[job.at] !== closedId || job.closed === closedId) return;
+  job.closed = closedId;
+  setTimeout(() => {
+    if (bulkLogin !== job) return;
+    job.at += 1;
+    openBulkLogin();
+  }, 800);
+}
+
+// ---------------- AI 放大 ----------------
+const upscaleSelect = document.getElementById('gpt-upscale-mode');
+function showUpscaleStatus(st) {
+  const hint = document.getElementById('gpt-upscale-hint');
+  hint.classList.toggle('fail-text', Boolean(st.error));
+  if (st.error) hint.textContent = st.error;
+  else if (st.checking) hint.textContent = '正在检查这台电脑能不能用…';
+  else if (st.current) hint.textContent = `正在放大 ${st.current} · ${Math.round(st.progress * 100)}%${st.waiting ? ` · 还有 ${st.waiting} 张在排队` : ''}`;
+  else hint.textContent = '';
+}
+window.flowAPI.onUpscaleChanged(showUpscaleStatus);
+upscaleSelect.addEventListener('change', async () => {
+  const want = upscaleSelect.value;
+  const res = await window.flowAPI.setUpscale(want);
+  state.config.gptAiUpscale = res.mode;
+  if (upscaleSelect.value !== want) return; // 检查的时候又改了，以最后选的为准
+  upscaleSelect.value = res.mode;
+  if (res.error) showToast(`AI 放大用不了：${res.error}`, true);
+  else showToast(res.mode === 'off' ? 'AI 放大已关闭' : `AI 放大已打开：${res.mode === 'fast' ? '快速' : '精细'}，之后出的图会自动放大`);
+});
+window.flowAPI.onGptImageUpscaled(({ taskId, filePath }) => {
+  const t = state.gptTasks.find((x) => x.id === taskId);
+  if (!t || t.filePath !== filePath) return;
+  const img = document.querySelector(`#task-row-${CSS.escape(taskId)} img`);
+  if (img) img.src = `${toFileUrl(filePath)}?t=${Date.now()}`;
 });
 
 document.querySelectorAll('.chk-show-browser-sync').forEach((el) => {
@@ -4171,6 +4567,28 @@ document.getElementById('mcp-client').addEventListener('change', async (e) => {
 document.getElementById('btn-copy-mcp-config').addEventListener('click', async () => {
   await navigator.clipboard.writeText(document.getElementById('mcp-config-snippet').value).catch(() => {});
   showToast('MCP 配置已复制');
+});
+
+// ---------- 云端 AI 控制（Muse 等） ----------
+let cloudMessage = '';
+function showCloudInfo(info) {
+  cloudMessage = info.message;
+  document.getElementById('cfg-cloud-enabled').checked = info.status !== 'off';
+  document.getElementById('btn-copy-cloud').disabled = !info.message;
+  document.getElementById('cloud-install').classList.toggle('hidden', info.installed);
+  document.getElementById('cloud-status-text').textContent = info.error
+    ? `○ ${info.error}`
+    : { off: '○ 未开启', starting: '正在连接 Cloudflare…', ready: '● 已开启，云端 AI 可以连接' }[info.status];
+}
+window.flowAPI.onCloudChanged(showCloudInfo);
+document.getElementById('cfg-cloud-enabled').addEventListener('change', async (e) => showCloudInfo(await window.flowAPI.setCloud(e.target.checked)));
+document.getElementById('btn-copy-cloud').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(cloudMessage);
+    showToast('已复制，发给 Muse 就行。里面有口令，不要发给别人');
+  } catch (err) {
+    showToast(`复制失败：${err.message}`, true);
+  }
 });
 
 // 本地路径转 file:// 地址（Windows 的 C:\ 和 Mac 的 / 开头都适用）

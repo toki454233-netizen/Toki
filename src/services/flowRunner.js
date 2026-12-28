@@ -9,7 +9,8 @@ function sleep(ms) {
 }
 
 function getSafeFileName(str) {
-  return String(str).replace(/[\\/:*?"<>|]/g, '_').trim();
+  const name = String(str).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
+  return /^\.+$/.test(name) ? '_' : name; // 「..」会跑到上一级文件夹去
 }
 
 function getTodayDateStr() {
@@ -222,7 +223,10 @@ function flowPageHookInit() {
         if (best) return { image: best };
         return { error: '2K 接口没有返回图片', shape: `字段 ${st.M}/${st.O} 编号 ${String(mediaId).slice(0, 40)} → ` + shape(res, 0).slice(0, 600) };
       } catch (e) {
-        return { error: String((e && e.message) || e) };
+        // 谷歌把真正的原因（如 PUBLIC_ERROR_UNUSUAL_ACTIVITY）放在 status 里，message 往往是空的
+        let why = '';
+        try { why = (JSON.stringify(e.status).match(/"([A-Z][A-Z_]{6,})"/) || [])[1] || ''; } catch {}
+        return { error: why || String((e && e.message) || e) };
       }
     };
   } catch {}
@@ -253,6 +257,8 @@ function readImageSize(buf) {
   } catch {}
   return null;
 }
+
+const isUnusual = (error) => /UNUSUAL_ACTIVITY/.test(error || '');
 
 function interleaveChunksByGroup(taskList, chunkSize) {
   if (!Array.isArray(taskList) || taskList.length <= 1) return taskList;
@@ -1091,11 +1097,64 @@ class FlowAutomationManager {
     return { buf, size };
   }
 
+  /** 只存到小图的先记在这个页面上，过一会儿再补 2K。记下文件大小和时间，用户动过的文件不覆盖 */
+  remember2K(page, it) {
+    if (!it.mediaId || it.no2K) return;
+    try {
+      const { size, mtimeMs } = fs.statSync(it.outFile);
+      (page.__toki2K = page.__toki2K || []).push({ mediaId: it.mediaId, outFile: it.outFile, label: it.label, size, mtimeMs });
+    } catch {}
+  }
+
+  /** 把之前只存到小图的补成 2K；又被谷歌拒绝就马上停下，不连着要 */
+  async fill2K(page, context, stopCheck) {
+    const list = page.__toki2K || [];
+    const left = [];
+    let refused = false;
+    for (const it of list) {
+      let st = null;
+      try { st = fs.statSync(it.outFile); } catch {}
+      if (!st || st.size !== it.size || st.mtimeMs !== it.mtimeMs) continue; // 已被移走、改名或重画
+      if (refused || stopCheck()) { left.push(it); continue; }
+      const r = await this.fetch2KViaApi(page, it.mediaId, context, 60000);
+      if (r.buf && Math.max(r.size.w, r.size.h) >= 2000) {
+        fs.writeFileSync(it.outFile, r.buf);
+        this.log('success', `${it.label} 已补成 2K（${r.size.w}×${r.size.h}）`);
+      } else {
+        refused = isUnusual(r.error);
+        left.push(it);
+      }
+    }
+    page.__toki2K = left;
+    return left.length;
+  }
+
+  /** 全部画完后，还有没补上 2K 的就隔一会儿再试，最多两次 */
+  async finish2K(page, context, stopCheck, reload) {
+    for (const seconds of [30, 90]) {
+      const n = (page.__toki2K || []).length;
+      if (!n || stopCheck()) return;
+      this.log('info', `还有 ${n} 张没拿到 2K，${seconds} 秒后自动再补一次（图已经存好，可以先看）`);
+      for (let i = 0; i < seconds && !stopCheck(); i += 1) await sleep(1000);
+      if (stopCheck()) return;
+      await reload();
+      await this.waitHook(page);
+      await this.fill2K(page, context, stopCheck);
+    }
+    const left = page.__toki2K || [];
+    if (left.length) this.log('warn', `谷歌一直没给 2K，这 ${left.length} 张先是 1K：${left.map((x) => x.label).join('、')}`);
+  }
+
+  /** 刷新后等 Flow 的放大模块加载好 */
+  async waitHook(page) {
+    await page.waitForFunction(() => { const f = window.__tokiFlow; return f && f.R && f.O && f.M; }, null, { timeout: 12000 }).catch(() => {});
+  }
+
   /** 补救：点界面只拿到 1K 的，再用 2K 接口试一次，拿到真 2K 就覆盖 */
   async upgrade1KTo2K(page, items, context, stopCheck) {
     for (const it of items) {
       if (stopCheck()) break;
-      if (!it.saved || it.method !== '1K' || !it.mediaId) continue;
+      if (!it.saved || it.method !== '1K' || !it.mediaId || it.no2K || it.refused) continue;
       const r = await this.fetch2KViaApi(page, it.mediaId, context, 60000);
       if (r.buf && Math.max(r.size.w, r.size.h) >= 2000) {
         fs.writeFileSync(it.outFile, r.buf);
@@ -1106,16 +1165,36 @@ class FlowAutomationManager {
     }
   }
 
-  async downloadBatchTiles(page, items, context, isStopped) {
+  async downloadBatchTiles(page, items, context, isStopped, reload = async () => {}) {
     if (!items || items.length === 0) return;
     const stopCheck = () => (typeof isStopped === 'function' ? isStopped() : this.shouldStop);
 
     // 第一步：先用 Flow 自己的 2K 函数直接取图（快、稳、不碰界面）；拿不到的再走下面点界面的老办法
     let hookMissingLogged = false;
+    let refusals = 0; // 谷歌以「异常活动」拒绝给 2K 的次数：第一次停 15 秒刷新再试，第二次就不再要，先存小图以后补
     for (const it of items) {
       if (stopCheck() || it.saved || !it.mediaId) continue;
+      if (refusals >= 2) { it.refused = true; continue; }
       let r = await this.fetch2KViaApi(page, it.mediaId, context);
-      if (!r.buf && r.error !== 'NO_HOOK' && !stopCheck()) {
+      if (isUnusual(r.error)) {
+        refusals += 1;
+        if (refusals === 1) {
+          this.log('warn', `${it.label} 谷歌暂时不给 2K（异常活动），停 15 秒再试`);
+          for (let i = 0; i < 15 && !stopCheck(); i += 1) await sleep(1000);
+          if (stopCheck()) break;
+          await reload();
+          await this.waitHook(page);
+          r = await this.fetch2KViaApi(page, it.mediaId, context);
+          if (isUnusual(r.error)) refusals += 1;
+        }
+        if (isUnusual(r.error)) {
+          it.refused = true;
+          this.log('warn', '谷歌还是不给 2K，这批先存 1K，之后自动补');
+          continue;
+        }
+      }
+      if (/MODEL_REQUIREMENT_MISMATCH/.test(r.error || '')) it.no2K = true; // 这张图本来就不能放大，重试没用
+      if (!r.buf && !it.no2K && r.error !== 'NO_HOOK' && !stopCheck()) {
         // 偶发失败（网络抖动、Flow 放大接口一时没响应）：等一下再试一次，尽量不退回点界面
         this.log('warn', `${it.label} 2K 直取失败（${r.error}），3 秒后重试`);
         await sleep(3000);
@@ -1126,7 +1205,10 @@ class FlowAutomationManager {
         it.saved = true;
         it.method = '2K';
         it.dims = `${r.size.w}×${r.size.h}`;
-        if (Math.max(r.size.w, r.size.h) < 2000) this.log('warn', `${it.label} 2K 接口返回尺寸偏小：${it.dims}`);
+        if (Math.max(r.size.w, r.size.h) < 2000) {
+          it.method = '1K';
+          this.log('warn', `${it.label} 2K 接口返回尺寸偏小：${it.dims}`);
+        }
       } else if (r.error === 'NO_HOOK') {
         if (!hookMissingLogged) {
           this.log('warn', '2K 直取功能暂未就绪（Flow 页面还没加载放大模块），本批先用点界面下载，之后会自动切换');
@@ -1137,9 +1219,18 @@ class FlowAutomationManager {
         this.log('warn', `${it.label} 2K 直取重试仍失败（${r.error}），改用点界面下载`);
       }
     }
-    if (items.every((x) => x.saved)) {
+    if (items.every((x) => x.saved && x.method === '2K')) {
       this.log('info', `本批下载：2K ${items.length} 张（直取）`);
+      if (!refusals) await this.fill2K(page, context, stopCheck);
       return;
+    }
+    // 谷歌正在拒绝时点界面要 2K 也一样被拒，还会加重怀疑：直接存网页原图（1K）
+    for (const it of items.filter((x) => x.refused && !x.saved && !stopCheck())) {
+      try {
+        await this.directOriginal(it.src, it.outFile, context);
+        it.saved = true;
+        it.method = '1K';
+      } catch {}
     }
     if (!page.__tokiDl) {
       page.__tokiDl = [];
@@ -1275,6 +1366,7 @@ class FlowAutomationManager {
         it.error = it.error || e2.message;
       }
     }
+    items.filter((x) => x.saved && x.method !== '2K').forEach((x) => this.remember2K(page, x));
     const n2k = items.filter((x) => x.method === '2K').length;
     const n1k = items.filter((x) => x.method === '1K').length;
     const nOrig = items.filter((x) => x.saved && x.method !== '2K' && x.method !== '1K').length;
@@ -1679,6 +1771,8 @@ class FlowAutomationManager {
           await lc.close().catch(() => {});
         }
         if (context) {
+          // 换号前最后补一次，换走以后就取不到这个号里的 2K 了
+          if (page && (page.__toki2K || []).length && !stopped()) await this.fill2K(page, context, stopped).catch(() => {});
           this.activeContexts.delete(context);
           await context.close().catch(() => {});
         }
@@ -1759,7 +1853,13 @@ class FlowAutomationManager {
         while (!stopped() && !noMoreAccounts) {
           // 从队列领取一批（同步完成领取，中间不等待，避免两个通道领到同一批）
           const start = this.queueIndex;
-          if (start >= this.pendingTasks.length) break;
+          if (start >= this.pendingTasks.length) {
+            const hasNew = () => this.queueIndex < this.pendingTasks.length; // 等着补 2K 时又加了新词：先去画新词
+            await this.finish2K(page, context, () => stopped() || hasNew(), () => reloadWorkspace(2500))
+              .catch((e) => this.log('warn', `补 2K 没做完：${e.message}（图已经存好，不影响）`));
+            if (hasNew() && !stopped()) continue;
+            break;
+          }
           const sig = taskSig(this.pendingTasks[start]);
           let end = start + 1;
           while (end < this.pendingTasks.length && end - start < chunkSize && taskSig(this.pendingTasks[end]) === sig) end += 1;
@@ -1911,7 +2011,8 @@ class FlowAutomationManager {
                 }
               }
 
-              await this.downloadBatchTiles(page, dlItems, context, stopped);
+              let reloadErr = null; // 刷新出错也先把出好的图存完，再往外报
+              await this.downloadBatchTiles(page, dlItems, context, stopped, () => reloadWorkspace(2500).catch((e) => { reloadErr = e; }));
               await this.keepMinimized(page);
 
               for (const task of todo) {
@@ -1932,6 +2033,7 @@ class FlowAutomationManager {
 
               todo = todo.filter((t) => !t.__done);
               inflightChunk = todo;
+              if (reloadErr) throw reloadErr;
               if (todo.length === 0) {
                 chunkDone = true;
                 consecutiveUnusual = 0;

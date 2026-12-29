@@ -44,6 +44,25 @@ function findExistingOutputs(targetFile) {
   });
 }
 
+/** Flow 网页上能选的全部尺寸 */
+const FLOW_RATIOS = ['9:16', '16:9', '1:1', '3:4', '4:3', '4:5', '5:4', '2:3', '3:2', '21:9', '1:4', '4:1', '1:8', '8:1'];
+const cleanRatio = (r) => (FLOW_RATIOS.includes(r) ? r : '9:16');
+
+/** 重跑前把原来的图复制到旁边的「旧图」文件夹，新图不如旧图时还能找回来。没复制成就抛错，不去盖旧图 */
+function keepOldOutputs(targetFile) {
+  const old = findExistingOutputs(targetFile);
+  if (old.length === 0) return 0;
+  const dir = path.join(path.dirname(targetFile), '旧图');
+  fs.mkdirSync(dir, { recursive: true });
+  const d = new Date();
+  const stamp = [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('');
+  for (const f of old) {
+    const { name, ext } = path.parse(f);
+    fs.copyFileSync(f, path.join(dir, `${name}_${stamp}${ext}`));
+  }
+  return old.length;
+}
+
 // ---------------- 防抢焦点 ----------------
 // Toki 控制的 Chrome 启动或改窗口时，Windows 可能把它切到前台、抢走你的键盘焦点。
 // 这里记住你正在用的窗口；一旦发现前台变成了「Toki 自己的 Chrome」（按账号目录识别，不会误判你自己的 Chrome），
@@ -631,25 +650,51 @@ class FlowAutomationManager {
   }
 
   /**
-   * 确保 Flow 参数锁定为：图片 + 9:16 + 指定模型（默认 Nano Banana 2.1） + 指定出图数量（默认 x1）
+   * 确保 Flow 参数锁定为：图片 + 指定尺寸（默认 9:16） + 指定模型（默认 Nano Banana 2.1） + 指定出图数量（默认 x1）
    */
-  async ensureFlowParams(page, flowModel = 'Nano Banana 2.1', flowOutputCount = 1) {
+  async ensureFlowParams(page, flowModel = 'Nano Banana 2.1', flowOutputCount = 1, aspectRatio = '9:16') {
+    const ratio = cleanRatio(aspectRatio);
+    let badRatio = '';
     const targetModel = flowModel || 'Nano Banana 2.1';
     let lastSeen = '';
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const res = await this.ensureFlowParamsOnce(page, targetModel, flowOutputCount);
-      if (res.modelOk) return;
+      const res = await this.ensureFlowParamsOnce(page, targetModel, flowOutputCount, ratio);
+      if (res.modelOk && res.ratioOk) {
+        page.__tokiRatio = ratio;
+        return;
+      }
+      badRatio = res.modelOk ? res.seenRatio || '读不到' : '';
       lastSeen = res.seen || lastSeen;
-      this.log('warn', `模型核对未通过（第 ${attempt}/3 次）：要求「${targetModel}」，页面显示「${res.seen || '读不到'}」${res.reason ? `（${res.reason}）` : ''}，重新切换...`);
+      if (badRatio) this.log('warn', `尺寸核对未通过（第 ${attempt}/3 次）：要求 ${ratio}，页面显示 ${badRatio}，重新切换...`);
+      else this.log('warn', `模型核对未通过（第 ${attempt}/3 次）：要求「${targetModel}」，页面显示「${res.seen || '读不到'}」${res.reason ? `（${res.reason}）` : ''}，重新切换...`);
       await page.keyboard.press('Escape').catch(() => {});
       await sleep(1500);
     }
+    // 设置按钮一直没出现：是这个号的页面不对，不是模型不对，让外面换号
+    if (!lastSeen) throw new Error('Flow 页面里找不到出图设置按钮');
+    if (badRatio) throw new Error(`MODEL_MISMATCH: 无法切换到尺寸 ${ratio}（页面显示 ${badRatio}），为防止出错尺寸已停止本通道`);
     // 宁可停下也不暗中用错模型出图、白烧额度
     throw new Error(`MODEL_MISMATCH: 无法切换到模型「${targetModel}」（页面显示「${lastSeen || '读不到'}」），为防止用错模型出图已停止本通道`);
   }
 
-  /** 切一次参数并核对模型，返回 { modelOk, seen, reason } */
-  async ensureFlowParamsOnce(page, targetModel, flowOutputCount = 1) {
+  /** 有的号会停在「Flow 智能体」聊天模式，出图设置被换掉了：收起聊天面板并关掉智能体，回到普通出图 */
+  async leaveAgentMode(page) {
+    const closePanel = page.locator('button:has-text("right_panel_close")').first();
+    if (await closePanel.isVisible().catch(() => false)) {
+      await closePanel.click().catch(() => {});
+      await sleep(1500);
+    }
+    const agentOn = page.locator('button[aria-pressed="true"]').filter({ hasText: /spark/ }).first();
+    if (await agentOn.isVisible().catch(() => false)) {
+      await agentOn.click().catch(() => {});
+      await sleep(1500);
+      this.log('info', '这个号停在 Flow 智能体聊天模式，已自动切回普通出图');
+    }
+  }
+
+  /** 切一次参数并核对模型和尺寸，返回 { modelOk, ratioOk, seen, seenRatio, reason } */
+  async ensureFlowParamsOnce(page, targetModel, flowOutputCount = 1, ratio = '9:16') {
+    let seenRatio = '';
     const targetCount = Math.max(1, Math.min(4, Number(flowOutputCount) || 1));
     const countTag = `x${targetCount}`;
     const modelRegex = buildModelRegex(targetModel);
@@ -660,18 +705,22 @@ class FlowAutomationManager {
     try {
       const paramTrigger = page.getByRole('button', { name: /设置触发器|Settings|설정 트리거/i }).first()
         .or(page.getByRole('button', { name: /Nano Banana|Imagen|Veo/i }).last());
+      if (!(await paramTrigger.isVisible().catch(() => false))) await this.leaveAgentMode(page);
       if (!(await paramTrigger.isVisible().catch(() => false))) {
         return { modelOk: false, seen: '', reason: '找不到参数设置按钮' };
       }
 
       const currentText = (await paramTrigger.innerText().catch(() => '')) || '';
-      if (modelRegex.test(currentText) && currentText.includes('9_16') && currentText.includes(countTag)) {
+      if (modelRegex.test(currentText) && ratio === '9:16' && currentText.includes('crop_9_16') && currentText.includes(countTag)) {
         this.log('info', `Flow 参数已锁定：图片 / 9:16 / ${targetModel} / ${countTag}`);
-        return { modelOk: true, seen: targetModel };
+        return { modelOk: true, ratioOk: true, seen: targetModel, seenRatio: ratio };
       }
 
-      await paramTrigger.click();
-      await sleep(700);
+      // 设置面板选完不会自己关，还开着时再点按钮反而会把它关掉
+      const panel = page.locator('.cdk-overlay-pane button:has-text("arrow_drop_down")').first();
+      if (!(await panel.isVisible().catch(() => false))) await paramTrigger.click();
+      await panel.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+      await sleep(400);
 
       const settingsPane = page.locator('.cdk-overlay-pane').last();
 
@@ -682,23 +731,23 @@ class FlowAutomationManager {
         await sleep(300);
       }
 
-      // 2. 确保比例为 9:16
-      const ratioDropdown = settingsPane.locator('button:has-text("arrow_drop_down")').filter({ hasText: /16:9|9:16|1:1|4:3|3:4/ }).first();
-      if (await ratioDropdown.isVisible().catch(() => false)) {
-        const rTxt = (await ratioDropdown.innerText().catch(() => '')) || '';
-        if (!rTxt.includes('9:16')) {
-          await ratioDropdown.click();
-          await sleep(400);
-          const ratioPane = page.locator('.cdk-overlay-pane').last();
-          const opt916 = ratioPane.locator('button, [role="option"], [role="menuitem"]').filter({ hasText: /9:16/ }).first();
-          if (await opt916.isVisible().catch(() => false)) {
-            await opt916.click();
-            await sleep(400);
-          } else {
-            await page.keyboard.press('Escape').catch(() => {});
-            await sleep(200);
-          }
+      // 2. 选尺寸，选完读回来核对（Flow 会记住上次用的尺寸，不能当它默认就是 9:16）
+      const ratioDropdown = page.locator('.cdk-overlay-pane button:has-text("arrow_drop_down")').filter({ hasText: /\d+:\d+/ }).first();
+      const readRatio = async () => (((await ratioDropdown.innerText({ timeout: 2000 }).catch(() => '')) || '').match(/\d+:\d+/) || [''])[0];
+      seenRatio = await readRatio();
+      if (seenRatio && seenRatio !== ratio) {
+        await ratioDropdown.click();
+        await sleep(500);
+        const ratioPane = page.locator('.cdk-overlay-pane').last();
+        const opt = ratioPane.locator('button, [role="option"], [role="menuitem"]').filter({ hasText: new RegExp(`(^|\\D)${ratio}(\\D|$)`) }).first();
+        if (await opt.isVisible().catch(() => false)) {
+          await opt.click();
+          await sleep(500);
+        } else {
+          await page.keyboard.press('Escape').catch(() => {});
+          await sleep(200);
         }
+        seenRatio = await readRatio();
       }
 
       // 3. 确保模型为指定模型（默认 Nano Banana 2.1，必须限定在二级弹窗 .cdk-overlay-pane 内点击）
@@ -741,6 +790,12 @@ class FlowAutomationManager {
         await page.keyboard.press('Escape').catch(() => {});
         await sleep(250);
       }
+      if (await panel.isVisible().catch(() => false)) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await sleep(300);
+        if (await panel.isVisible().catch(() => false)) await paramTrigger.click().catch(() => {});
+        await sleep(300);
+      }
       const finalTriggerText = ((await paramTrigger.innerText().catch(() => '')) || '').replace(/\s+/g, ' ');
       // 弹窗里没找到模型下拉框时，退而用参数按钮上的文字核对
       if (!seen) {
@@ -748,11 +803,11 @@ class FlowAutomationManager {
         modelOk = modelRegex.test(finalTriggerText);
         if (!modelOk && !reason) reason = '设置面板里找不到模型下拉框';
       }
-      if (modelOk) this.log('info', `已确认 Flow 参数：${finalTriggerText || `图片 / 9:16 / ${targetModel} / ${countTag}`}`);
+      if (modelOk && seenRatio === ratio) this.log('info', `已确认 Flow 参数：图片 / ${ratio} / ${targetModel} / ${countTag}`);
     } catch (e) {
       reason = `检查参数异常: ${e.message}`;
     }
-    return { modelOk, seen, reason };
+    return { modelOk, ratioOk: seenRatio === ratio, seen, seenRatio, reason };
   }
 
   /**
@@ -938,7 +993,9 @@ class FlowAutomationManager {
         if (base) refNames.add(norm(base));
       }
     }
-    const newDone = tiles.filter((t) => t.mediaId && !before.ids.has(t.mediaId) && !refNames.has(norm(t.aria)));
+    // 图刚出来时「生成中」标记还会留一会儿：这时还算生成中，不然同一张会被数两遍，后面的图和文件名就全错位
+    const isNewDone = (t) => t.mediaId && !t.pending && !before.ids.has(t.mediaId);
+    const newDone = tiles.filter((t) => isNewDone(t) && !refNames.has(norm(t.aria)));
     let matchedCount = 0;
 
     if (newDone.length > 0 && tiles.some((t) => norm(t.aria))) {
@@ -972,7 +1029,6 @@ class FlowAutomationManager {
       const nonRef = tiles.filter((t) => !refNames.has(norm(t.aria)));
       const topN = newDone.length + Math.max(0, failedNew) + Math.max(0, pendingNew);
       const top = nonRef.slice(0, topN);
-      const isNewDone = (t) => t.mediaId && !before.ids.has(t.mediaId);
       if (top.length === topN && top.filter(isNewDone).length === newDone.length) {
         top.slice().reverse().forEach((t, i) => {
           if (!isNewDone(t)) return;
@@ -1210,6 +1266,8 @@ class FlowAutomationManager {
         it.saved = true;
         it.method = '2K';
         it.dims = `${r.size.w}×${r.size.h}`;
+        const [rw, rh] = String(it.ratio || '').split(':').map(Number);
+        if (rh && Math.abs(r.size.w / r.size.h / (rw / rh) - 1) > 0.1) this.log('warn', `${it.label} 出来的图是 ${it.dims}，和选的尺寸 ${it.ratio} 对不上`);
         if (Math.max(r.size.w, r.size.h) < 2000) {
           it.method = '1K';
           this.log('warn', `${it.label} 2K 接口返回尺寸偏小：${it.dims}`);
@@ -1631,6 +1689,20 @@ class FlowAutomationManager {
     return { cancelled };
   }
 
+  /** 单条重跑：先留一份旧图。留不成就不重跑，返回 false */
+  saveOld(task, targetFile) {
+    if (!task.keepOld) return true;
+    try {
+      const n = keepOldOutputs(targetFile);
+      if (n) this.log('info', `${task.seq} 重跑前已把 ${n} 张旧图存进「旧图」文件夹`);
+      return true;
+    } catch (e) {
+      this.log('error', `${task.seq} 的旧图没能另存（${e.message}），为免丢图没有重跑`);
+      if (this.onTaskUpdateCb) this.onTaskUpdateCb(task.id, 'failed', '旧图没能另存，为免丢图没有重跑');
+      return false;
+    }
+  }
+
   appendTasks(newTasks) {
     if (!this.isRunning) {
       return { appended: 0, total: 0 };
@@ -1640,6 +1712,7 @@ class FlowAutomationManager {
     for (const task of newTasks) {
       const targetFile = buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate);
 
+      if (!this.saveOld(task, targetFile)) continue;
       const existing = task.forceRerun ? [] : findExistingOutputs(targetFile);
       if (existing.length > 0) {
         this.log('info', `[追加跳过] ${task.seq} 已存在本地文件（${existing.length} 张）`);
@@ -1717,6 +1790,7 @@ class FlowAutomationManager {
     for (const task of tasks) {
       const targetFile = buildTargetFile(outputDir, task, groupByDate);
 
+      if (!this.saveOld(task, targetFile)) continue;
       const existing = task.forceRerun ? [] : findExistingOutputs(targetFile);
       if (existing.length > 0) {
         this.log('info', `[跳过] ${task.seq} 已存在本地文件（${existing.length} 张）`);
@@ -1772,7 +1846,7 @@ class FlowAutomationManager {
     let aliveWorkers = workerCount;
 
     // 同一批只领同一组、同一套底图的词，防止两组混在一批里导致图和文件名对错号
-    const taskSig = (t) => `${t.groupLabel || ''}||${t.noRef ? '__noref__' : (t.refImagePaths || []).join('|')}`;
+    const taskSig = (t) => `${t.groupLabel || ''}||${t.noRef ? '__noref__' : (t.refImagePaths || []).join('|')}||${cleanRatio(t.aspectRatio)}`;
 
     const runWorker = async (workerIdx) => {
       if (workerIdx > 0) await sleep(workerIdx * 500);
@@ -1782,6 +1856,7 @@ class FlowAutomationManager {
       let page = null;
       let consecutiveUnusual = 0;
       let lastRefSignature = null;
+      let wantRatio = cleanRatio((this.pendingTasks[this.queueIndex] || {}).aspectRatio);
       let inflightChunk = null;
 
       const openAccountPage = async (acc) => {
@@ -1814,7 +1889,7 @@ class FlowAutomationManager {
         await sleep(3000);
         await this.dismissRewardPopup(page);
         await this.ensureInProjectWorkspace(page);
-        await this.ensureFlowParams(page, flowModel, countPerPrompt);
+        await this.ensureFlowParams(page, flowModel, countPerPrompt, wantRatio);
         await this.keepMinimized(page);
         await this.logPageDiagnostics(page, acc.name, '启动');
       };
@@ -1857,7 +1932,7 @@ class FlowAutomationManager {
           await sleep(waitMs);
           await this.dismissRewardPopup(page);
           await this.ensureInProjectWorkspace(page);
-          await this.ensureFlowParams(page, flowModel, countPerPrompt);
+          await this.ensureFlowParams(page, flowModel, countPerPrompt, wantRatio);
           await this.keepMinimized(page);
         } catch (reloadErr) {
           if (String(reloadErr.message).startsWith('MODEL_MISMATCH')) throw reloadErr;
@@ -1901,6 +1976,7 @@ class FlowAutomationManager {
           const chunk = this.pendingTasks.slice(start, end);
           this.queueIndex = end;
           inflightChunk = chunk;
+          wantRatio = cleanRatio(chunk[0].aspectRatio);
           this.log('info', `>>> [通道${workerIdx + 1} · ${currentAccount.name}] 领取批次 (${start + 1} ~ ${start + chunk.length} / 共 ${this.pendingTasks.length} 条)`);
 
           let chunkDone = false;
@@ -1947,10 +2023,11 @@ class FlowAutomationManager {
                   await sleep(2500);
                   await this.dismissRewardPopup(page);
                   await this.ensureInProjectWorkspace(page);
-                  await this.ensureFlowParams(page, flowModel, countPerPrompt);
+                  await this.ensureFlowParams(page, flowModel, countPerPrompt, wantRatio);
                   beforeIds = await this.snapshotTileIds(page);
                 }
                 lastRefSignature = refSig;
+                if (page.__tokiRatio !== wantRatio) await this.ensureFlowParams(page, flowModel, countPerPrompt, wantRatio);
 
                 if (!task.noRef) {
                   const hasRef = await this.ensureReferenceImages(page, task.refImagePaths);
@@ -2039,6 +2116,7 @@ class FlowAutomationManager {
                     mediaId,
                     shortId: String(mediaId || '').slice(0, 8).toLowerCase(),
                     src,
+                    ratio: cleanRatio(task.aspectRatio),
                     outFile,
                     label: `${task.seq}${countPerPrompt > 1 ? ` (#${j + 1})` : ''}`,
                     saved: false,
@@ -2313,5 +2391,6 @@ module.exports = {
   FlowAutomationManager,
   buildTargetFile,
   findExistingOutputs,
+  keepOldOutputs,
   readImageSize
 };

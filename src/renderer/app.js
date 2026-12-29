@@ -244,6 +244,7 @@ function renderSettings() {
   document.getElementById('gpt-concurrency').value = c.gptConcurrency || 4;
   document.getElementById('gemini-concurrency').value = c.geminiConcurrency || 2;
   document.getElementById('ws-engine').value = flowPageEngine();
+  document.getElementById('ws-flow-ratio').value = c.flowAspectRatio || '9:16';
   document.getElementById('gpt-upscale-mode').value = c.gptAiUpscale || 'off';
   syncFlowPageButtons();
   refreshMcpCard();
@@ -449,7 +450,7 @@ function renderGroups() {
             <span class="ref-drop-label">+ 垫图</span>
           </div>
           <button class="btn small primary grp-run-one" title="只运行本组打勾且未完成/失败的词（跳过已完成）">▶ 运行</button>
-          ${doneCount > 0 ? '<button class="btn small secondary grp-rerun-all" title="清空完成状态，重新生成本组所有打勾的词">↻ 全重跑</button>' : ''}
+          ${doneCount > 0 ? '<button class="btn small secondary grp-rerun-all" title="重新生成本组所有打勾的词，原来的图会留在「旧图」文件夹">↻ 全重跑</button>' : ''}
           <button class="btn small danger grp-del" title="删除此工作组">✕</button>
         </div>
       </div>
@@ -533,7 +534,7 @@ function renderGroups() {
                 <th style="width:160px;">保存文件名</th>
                 <th>提示词内容（格子可直接修改）</th>
                 <th style="width:105px;">状态 / 成图</th>
-                <th style="width:72px;">操作</th>
+                <th style="width:112px;">操作</th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -629,7 +630,7 @@ function renderGroups() {
             <td><input type="text" class="cell-input cell-prompt" value="${escapeHtml(item.prompt)}" />${item.status === 'failed' && item.errorMsg ? `<div class="fail-text" style="font-size:12px;padding:2px 6px;white-space:normal;">${escapeHtml(item.errorMsg)}</div>` : ''}</td>
             <td class="task-status st-${item.status || 'pending'}" style="text-align:left;width:105px;" title="${escapeHtml(item.status === 'failed' && item.errorMsg ? item.errorMsg : '')}">${thumbHtml}<span>${escapeHtml(stText)}</span></td>
             <td>
-              <button class="btn small secondary cell-retry" title="重跑这一格" style="padding:2px 6px;">▶</button>
+              <button class="btn small secondary cell-retry" title="${item.status === 'done' ? '不满意就只重画这一张，原来的图会留在「旧图」文件夹' : '只跑这一格'}" style="padding:2px 6px;white-space:nowrap;">${item.status === 'done' ? '↻ 重跑' : '▶'}</button>
               <button class="btn small secondary cell-del" title="删行" style="padding:2px 6px;">✕</button>
             </td>
           `;
@@ -651,7 +652,7 @@ function renderGroups() {
           }
           tr.querySelector('.cell-retry').addEventListener('click', () => {
             if (!item.prompt.trim()) return showToast('请先填写提示词！', true);
-            runBuiltinGroups([{ ...g, items: [item] }], false, true);
+            runOneCell(g, item);
           });
           tr.querySelector('.cell-del').addEventListener('click', () => {
             g.items.splice(rIdx, 1);
@@ -1099,6 +1100,8 @@ const flowPageEngine = () => (state.config && state.config.flowEngine === 'gemin
 const isFlowEngineRunning = (engine) => Boolean(engine === 'gemini' ? state.geminiRunning : state.isRunning);
 
 function syncFlowPageButtons() {
+  document.getElementById('ws-flow-ratio').disabled = flowPageEngine() === 'gemini';
+  document.getElementById('ws-ratio-box').title = flowPageEngine() === 'gemini' ? 'Gemini 网页不能选尺寸，要在提示词里写' : 'Flow 出图的尺寸，默认 9:16；对之后点运行的词起作用，已经在排队的不变';
   const running = isFlowEngineRunning(flowPageEngine());
   document.getElementById('btn-start-batch').classList.toggle('hidden', running);
   document.getElementById('btn-append-batch').classList.toggle('hidden', !running);
@@ -1122,7 +1125,7 @@ function isQueuedElsewhere(item, engine) {
 /** 把任务交给选中的账号池：正在跑就追加，没在跑就开始 */
 async function sendFlowPageTasks(engine, tasks) {
   const count = Math.max(1, Math.min(4, Number(document.getElementById('ws-flow-count')?.value || state.config?.flowOutputCount) || 1));
-  const list = engine === 'gemini' ? tasks.map((t) => ({ ...t, outputCount: count })) : tasks;
+  const list = engine === 'gemini' ? tasks.map((t) => ({ ...t, outputCount: count })) : tasks.map((t) => ({ ...t, aspectRatio: document.getElementById('ws-flow-ratio').value || '9:16' }));
   const running = isFlowEngineRunning(engine);
   list.forEach((t) => state.liveFlowTasks.set(String(t.id), engine));
   if (running) {
@@ -1149,6 +1152,13 @@ function finishFlowEngine(engine) {
   stopBtn.textContent = '⏹ 停止运行';
   setFlowEngineRunning(engine, false);
 }
+
+document.getElementById('ws-flow-ratio').addEventListener('change', async (e) => {
+  const val = e.target.value;
+  const res = await window.flowAPI.saveConfig({ flowAspectRatio: val });
+  state.config = res.config;
+  showToast(`Flow 尺寸改成 ${val}，之后点运行的词都按这个出`);
+});
 
 document.getElementById('ws-engine').addEventListener('change', async (e) => {
   const res = await window.flowAPI.saveConfig({ flowEngine: e.target.value });
@@ -1180,7 +1190,8 @@ async function runBuiltinGroups(groupsList, onlyUndone = false, appendIfRunning 
         groupLabel: groupFolderLabel(g),
         refImagePaths: [...refs],
         noRef: refs.length === 0,
-        forceRerun: Boolean(forceRerunDone)
+        forceRerun: Boolean(forceRerunDone),
+        keepOld: Boolean(forceRerunDone)
       });
     }
   }
@@ -1189,13 +1200,37 @@ async function runBuiltinGroups(groupsList, onlyUndone = false, appendIfRunning 
     return;
   }
   if (tasks.length === 0) {
-    showToast(forceRerunDone ? '选中的工作组里还没有可运行的提示词！' : '所选词条已全部出图完成（如需重画请点「↻ 全重跑」）', true);
+    showToast(forceRerunDone ? '选中的工作组里还没有可运行的提示词！' : '所选词条已全部出图完成（只重画一张点那行的「↻ 重跑」，整组重画点「↻ 全重跑」）', true);
     return;
   }
   schedulePersistBuiltinGroups();
   renderGroups();
 
   await sendFlowPageTasks(engine, tasks);
+}
+
+/** 只跑这一格：已完成的也重画，不看有没有打勾 */
+async function runOneCell(g, item, engine = flowPageEngine()) {
+  if (['pending', 'running'].includes(item.status) && state.liveFlowTasks.has(String(item.id))) {
+    showToast('这条已经在排队或正在出图，不重复添加');
+    return;
+  }
+  const refs = Array.isArray(g.refImagePaths) ? g.refImagePaths : [];
+  g.refError = '';
+  item.status = 'pending';
+  item.errorMsg = '';
+  schedulePersistBuiltinGroups();
+  renderGroups();
+  await sendFlowPageTasks(engine, [{
+    id: item.id,
+    seq: item.seq || '未命名',
+    prompt: item.prompt,
+    groupLabel: groupFolderLabel(g),
+    refImagePaths: [...refs],
+    noRef: refs.length === 0,
+    forceRerun: true,
+    keepOld: true
+  }]);
 }
 
 // 同步表格
@@ -2416,10 +2451,12 @@ function renderGptPreview() {
       <span class="task-seq" style="width:150px;" title="${escapeHtml(t.seq)}">${escapeHtml(t.seq)}</span>
       <span class="task-prompt" style="cursor:pointer;" title="${failText ? escapeHtml(`失败原因：${failText}\n`) : ''}点击查看/编辑完整提示词">${failText ? `<span class="fail-text">失败原因：${escapeHtml(failText)}</span> · ` : ''}${escapeHtml(t.prompt)}</span>
       <span class="task-status st-${t.status || 'pending'}" style="width:70px;" title="${escapeHtml(failText)}">${statusLabel}</span>
+      <button class="btn small secondary" data-act="rerun" title="${t.status === 'done' ? '不满意就再画一张，原来的图不动，新图文件名后面加编号' : '只跑这一条'}" style="white-space:nowrap;">${t.status === 'done' ? '↻ 重跑' : '▶ 运行'}</button>
       <button class="btn small secondary" data-act="edit" title="查看/修改词">编辑</button>
       <button class="btn small danger" data-act="del" title="移除此条">✕</button>
     `;
 
+    row.querySelector('[data-act="rerun"]').addEventListener('click', () => rerunOneGpt(t));
     if (t.filePath) {
       row.querySelector('img').addEventListener('click', () => {
         window.flowAPI.openPath(t.filePath);
@@ -2436,6 +2473,30 @@ function renderGptPreview() {
   });
   schedulePersistGptTasks();
   showThumbs(list);
+}
+
+/** 只重跑这一条：用它自己当时的垫图和文件夹；同名自动加编号，不会盖掉旧图 */
+async function rerunOneGpt(t) {
+  if (t.status === 'running' || (t.status === 'pending' && state.gptRunning)) {
+    showToast('这条已经在排队或正在出图，不重复添加');
+    return;
+  }
+  t.status = 'pending';
+  t.errorMsg = '';
+  renderGptPreview();
+  const folderName = t.groupLabel || document.getElementById('gpt-folder-name').value.trim() || 'GPT出图';
+  const tasks = [{ ...t, groupLabel: folderName, refImagePaths: Array.isArray(t.refImagePaths) ? t.refImagePaths : [...state.gptRefPaths] }];
+  if (state.gptRunning) {
+    await window.flowAPI.appendGptBatch({ tasks });
+    showToast(`「${t.seq}」已加进当前队列重跑`);
+  } else {
+    state.gptRunning = true;
+    updateTitlebarStatus();
+    document.getElementById('btn-gpt-stop').classList.remove('hidden');
+    document.getElementById('btn-gpt-start').textContent = '+ 追加到队列';
+    await window.flowAPI.startGptBatch({ tasks });
+    showToast(`开始重跑「${t.seq}」`);
+  }
 }
 
 let editingPromptListType = 'gpt';

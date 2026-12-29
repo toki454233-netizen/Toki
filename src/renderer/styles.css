@@ -2411,3 +2411,9 @@ select option:checked { font-weight: 700; background: color-mix(in srgb, var(--p
 .rename-new.same { color: var(--muted); }
 .rename-new.bad { color: var(--danger); }
 #tab-rename .task-prompt { flex: 1; min-width: 0; }
+
+/* 批量 Flow 顶栏东西多，收紧一点，尽量排在一行 */
+.main-area .top-bar.ws-bar .actions { gap: 5px; }
+.ws-bar .toolbar-group { gap: 4px; padding: 3px 8px; }
+.ws-bar .toolbar-sep { margin: 0 1px; }
+.main-area .top-bar.ws-bar .actions > .btn { padding-left: 9px; padding-right: 9px; }

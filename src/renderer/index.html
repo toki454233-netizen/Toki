@@ -90,7 +90,7 @@
     <main class="main-area">
       <!-- 1. 内置批量生图工作表 -->
       <section class="tab-panel" id="tab-workspace">
-        <header class="top-bar" style="gap:10px;">
+        <header class="top-bar ws-bar" style="gap:10px;">
           <div>
             <h2 style="white-space:nowrap;">批量 Flow</h2>
           </div>
@@ -102,7 +102,7 @@
             </label>
             <span class="toolbar-sep"></span>
             <label class="checkbox-inline" style="font-size:12px;" title="这一批用哪个账号池出图。Flow 和 Gemini 用的是同一个画图模型，工作组、底图、文件夹和编号都一样">
-              <select id="ws-engine" style="width:92px;">
+              <select id="ws-engine" style="width:86px;">
                 <option value="flow">用 Flow</option>
                 <option value="gemini">用 Gemini</option>
               </select>
@@ -112,6 +112,25 @@
               <span>每组</span>
               <input type="number" id="ws-group-size" min="0" max="200" value="20" style="width:42px;text-align:center;" />
               <span>条</span>
+            </label>
+            <span class="toolbar-sep"></span>
+            <label class="checkbox-inline" style="font-size:12px;" title="Flow 出图的尺寸，默认 9:16；对之后点运行的词起作用，已经在排队的不变" id="ws-ratio-box">
+              <select id="ws-flow-ratio" style="width:62px;">
+                <option value="9:16">9:16</option>
+                <option value="16:9">16:9</option>
+                <option value="1:1">1:1</option>
+                <option value="3:4">3:4</option>
+                <option value="4:3">4:3</option>
+                <option value="4:5">4:5</option>
+                <option value="5:4">5:4</option>
+                <option value="2:3">2:3</option>
+                <option value="3:2">3:2</option>
+                <option value="21:9">21:9</option>
+                <option value="1:4">1:4</option>
+                <option value="4:1">4:1</option>
+                <option value="1:8">1:8</option>
+                <option value="8:1">8:1</option>
+              </select>
             </label>
             <span class="toolbar-sep"></span>
             <label class="checkbox-inline" style="font-size:12px;" title="批量生图工作表中，每个词一次生成几张图（与多镜头流水线独立）">

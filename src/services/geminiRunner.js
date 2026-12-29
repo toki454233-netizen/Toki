@@ -100,11 +100,16 @@ class GeminiAutomationManager extends GptAutomationManager {
     tell(true);
   }
 
+  saveOld(task, targetFile) {
+    return FlowAutomationManager.prototype.saveOld.call(this, task, targetFile);
+  }
+
   /** 和 Flow 一样：已经有图的跳过，缺底图的直接标失败 */
   prepareTasks(tasks) {
     const list = [];
     for (const task of tasks) {
       const baseFile = buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate);
+      if (!this.saveOld(task, baseFile)) continue;
       const existing = task.forceRerun ? [] : findExistingOutputs(baseFile);
       if (existing.length > 0) {
         this.log('info', `[跳过] ${task.seq} 已存在本地文件（${existing.length} 张）`);
@@ -141,7 +146,7 @@ class GeminiAutomationManager extends GptAutomationManager {
     return super.appendTasks(this.prepareTasks(newTasks));
   }
 
-  /** 全重跑覆盖旧图；其他情况同名自动加编号。换号重来时还用同一个名字 */
+  /** 重跑用原文件名（旧图已先另存）；其他情况同名自动加编号。换号重来时还用同一个名字 */
   pickTargetFile(task) {
     if (!task.pickedFile) task.pickedFile = task.forceRerun ? task.baseFile : reserveUniqueFile(task.baseFile, this.reservedFiles);
     return task.pickedFile;

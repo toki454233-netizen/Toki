@@ -103,6 +103,7 @@ const DEFAULT_CONFIG = {
   mcpEnabled: false, // 允许 AI 软件（MCP）控制 Toki，默认关闭
   flowModel: 'Nano Banana 2.1',
   flowOutputCount: 1,
+  flowAspectRatio: '9:16',
   pipelineFlowOutputCount: 3,
   groupByDate: true,
   showBrowser: false,

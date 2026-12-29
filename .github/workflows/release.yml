@@ -1,20 +1,10 @@
-# 推送 v 开头的标签（例如 v1.0.0）时：
-#   1. 打包 Windows 版，发布到 Releases
-#   2. 打包 Mac 版（Apple 芯片 + Intel），追加到同一个 Release
-# Mac 版在 Intel 苹果机器上打包（Apple 芯片机器经常排不上队），两种芯片的安装包都会生成。
-# Mac 打包失败不影响 Windows 版发布；之后可以在 Actions 页面点「Run workflow」，
-# 填要补打的版本标签（如 v1.0.0），只补打 Mac 版。
+# 推送 v 开头的标签（例如 v1.0.0）时，打包 Windows 版并发布到 Releases。
+# Mac 版由 mac.yml 接着打包，追加到同一个 Release。
 name: 打包发布
 
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 要补打 Mac 版的版本标签
-        required: true
-        default: v1.2.2
 
 permissions:
   contents: read
@@ -36,7 +26,6 @@ env:
 
 jobs:
   windows:
-    if: github.event_name == 'push'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -85,49 +74,3 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" out/* --title "Toki $GITHUB_REF_NAME" --notes-file .github/release-notes.md
           fi
-
-  mac:
-    needs: release
-    # 推送标签时排在 Windows 发布之后；手动补打时直接运行
-    if: always() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
-    runs-on: macos-15-intel
-    permissions:
-      contents: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm audit --omit=dev --audit-level=high
-      # Electron 是开发依赖，上面那句查不到它，但它会打进安装包，所以单独查
-      - name: 检查 Electron 漏洞
-        shell: bash
-        run: (npm audit --json || true) | node -e "$CHECK_ELECTRON"
-      - run: npm run build:mac
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      - name: 检查两种芯片的安装包
-        run: |
-          cd dist
-          ls -lh Toki-*-mac-*.dmg
-          test -f Toki-*-mac-arm64.dmg
-          test -f Toki-*-mac-x64.dmg
-          test "$(lipo -archs mac-arm64/Toki.app/Contents/MacOS/Toki)" = arm64
-          test "$(lipo -archs mac/Toki.app/Contents/MacOS/Toki)" = x86_64
-          codesign --verify --deep --strict mac-arm64/Toki.app
-          codesign --verify --deep --strict mac/Toki.app
-      - name: 追加到 Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd dist
-          shasum -a 256 Toki-*-mac-*.dmg > SHA256SUMS-mac.txt
-          cat SHA256SUMS-mac.txt
-          gh release upload "$RELEASE_TAG" Toki-*-mac-*.dmg SHA256SUMS-mac.txt --clobber

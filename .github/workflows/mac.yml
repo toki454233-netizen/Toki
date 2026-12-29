@@ -1,0 +1,142 @@
+# 打包 Mac 版，追加到已经发布的 Release。
+# GitHub 免费的苹果机器经常排不上（排 15 分钟没分到就取消），所以：
+#   1. 四种机器同时排，哪台分到都行，每台都会打出 Apple 芯片和 Intel 两个安装包
+#   2. 每 3 小时检查一次，最新版还缺 Mac 安装包就再试，已经有了就什么都不做
+# 也可以在 Actions 页面点「Run workflow」马上试一次。
+name: 打包 Mac 版
+
+on:
+  workflow_run:
+    workflows: ['打包发布']
+    types: [completed]
+  schedule:
+    - cron: '23 */3 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mac.yml']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要打包的版本标签（不填就是最新版）
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      need: ${{ steps.find.outputs.need }}
+    steps:
+      - name: 看看缺不缺 Mac 安装包
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then tag=$(gh release view --json tagName --jq .tagName); fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本标签不对：$tag"; exit 1; }
+          files=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          need=true
+          if grep -q 'mac-arm64\.dmg$' <<<"$files" && grep -q 'mac-x64\.dmg$' <<<"$files"; then need=false; fi
+          echo "$tag 需要打包 Mac 版：$need"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "need=$need" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.need == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26-intel, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # 不把 GitHub 口令留在磁盘上，免得打包时的第三方代码拿到
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      # Electron 是开发依赖，上面那句查不到它，但它会打进安装包，所以单独查
+      - name: 检查 Electron 漏洞
+        run: |
+          npm audit --json > audit.json || true
+          node -e '
+            const list = JSON.parse(require("fs").readFileSync("audit.json", "utf8")).vulnerabilities;
+            if (!list) throw new Error("没拿到 npm audit 的结果，不能确认 Electron 是否安全");
+            const e = list.electron;
+            if (e && ["high", "critical"].includes(e.severity)) { console.error("Electron 有高危漏洞，请先升级：", e.via); process.exit(1); }
+            console.log("Electron 没有已知的高危漏洞");'
+      - run: npm run build:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: 检查两种芯片的安装包
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          cd dist
+          ls -lh Toki-*-mac-*.dmg
+          test -f "Toki-${TAG#v}-mac-arm64.dmg"
+          test -f "Toki-${TAG#v}-mac-x64.dmg"
+          test "$(lipo -archs mac-arm64/Toki.app/Contents/MacOS/Toki)" = arm64
+          test "$(lipo -archs mac/Toki.app/Contents/MacOS/Toki)" = x86_64
+          codesign --verify --deep --strict mac-arm64/Toki.app
+          codesign --verify --deep --strict mac/Toki.app
+          hdiutil verify "Toki-${TAG#v}-mac-arm64.dmg"
+          hdiutil verify "Toki-${TAG#v}-mac-x64.dmg"
+      # 真的打开一次，确认不会一开就退（这台机器是哪种芯片就试哪种）
+      - name: 试开一次
+        run: |
+          app=dist/mac/Toki.app
+          if [ "$(uname -m)" = arm64 ]; then app=dist/mac-arm64/Toki.app; fi
+          "$app/Contents/MacOS/Toki" --user-data-dir="$RUNNER_TEMP/toki" > "$RUNNER_TEMP/toki.log" 2>&1 &
+          pid=$!
+          sleep 20
+          if ! kill -0 $pid; then cat "$RUNNER_TEMP/toki.log"; exit 1; fi
+          kill $pid
+          echo "能正常打开"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: toki-mac-${{ matrix.os }}
+          path: dist/Toki-*-mac-*.dmg
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [check, build]
+    # 只要有一台打包成功就发布
+    if: always() && needs.check.outputs.need == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: toki-mac-*
+          path: out
+      - name: 追加到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          mkdir -p out
+          dir=$(find out -mindepth 1 -maxdepth 1 -type d | sort | head -n 1)
+          if [ -z "$dir" ]; then echo "::warning::这次没有排到苹果机器，3 小时内会自动再试"; exit 0; fi
+          echo "用 $dir 打的包"
+          cd "$dir"
+          sha256sum Toki-*-mac-*.dmg | tee SHA256SUMS-mac.txt
+          gh release upload "$TAG" Toki-*-mac-*.dmg SHA256SUMS-mac.txt --clobber

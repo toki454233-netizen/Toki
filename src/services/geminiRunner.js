@@ -253,7 +253,7 @@ class GeminiAutomationManager extends GptAutomationManager {
     if (fresh) await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }); // 新的一套用全新对话，防止串图
     if ((await this.readLoginState(page)) === 'invalid') throw new Error('GPT_NOT_LOGGED_IN');
     const editor = page.locator(EDITOR).first();
-    await editor.waitFor({ state: 'visible', timeout: 25000 });
+    await this.waitEditor(page, editor);
     await sleep(1000);
     if (stopped()) throw new Error('已停止');
     if (fresh) await this.attachImages(page, task.refImagePaths);
@@ -289,7 +289,7 @@ class GeminiAutomationManager extends GptAutomationManager {
     this.log('info', `[${account.name}] Gemini 已出图，正在保存原图...`);
     const buf = await this.fetchImage(page, context, image);
     if (!buf) throw noRetry('Gemini 已经出图，但没能下载下来（可在 Gemini 网页的历史对话里手动保存）');
-    fs.writeFileSync(targetFile, buf);
+    await fs.promises.writeFile(targetFile, buf);
     const size = readImageSize(buf);
     if (size) this.log('info', `[${account.name}] ${task.seq} 图片尺寸 ${size.w}x${size.h}`);
   }
@@ -326,7 +326,7 @@ class GeminiAutomationManager extends GptAutomationManager {
       if (st.img || st.busy || !st.text) { textOnlySince = 0; continue; }
       if (LIMIT_RE.test(st.text)) throw limitError(st.text);
       if (!textOnlySince) textOnlySince = Date.now();
-      if (Date.now() - textOnlySince > 12000) throw noRetry(`Gemini 没有出图，它回复：${st.text.replace(/\s+/g, ' ').slice(0, 80)}`);
+      if (Date.now() - textOnlySince > 12000) throw this.wordRefused(st.text);
     }
     throw noRetry('等待 Gemini 出图超时');
   }

@@ -17,6 +17,15 @@ const state = {
   isRunning: false
 };
 
+// 弹确认框时整个界面会停住等你点，先告诉主进程，免得被当成卡死
+for (const name of ['alert', 'confirm']) {
+  const raw = window[name].bind(window);
+  window[name] = (msg) => {
+    window.flowAPI.dialogOpen(true);
+    try { return raw(msg); } finally { window.flowAPI.dialogOpen(false); }
+  };
+}
+
 // 顶部自定义标题栏控制
 document.getElementById('win-min').addEventListener('click', () => window.flowAPI.windowMinimize());
 document.getElementById('win-max').addEventListener('click', () => window.flowAPI.windowMaximize());
@@ -113,14 +122,94 @@ function getNextAutoName(list, prefix) {
   return `${prefix}-${String(next).padStart(2, '0')}`;
 }
 
-function appendLog({ time, level, message }) {
+// 出图时进度来得很密，同一块界面攒一小会儿只画一次。busy 返回 true 时（比如正在打字）先不画
+const renderTimers = new Map();
+function renderSoon(key, fn, busy) {
+  if (renderTimers.has(key)) return;
+  const run = () => {
+    if (busy && busy()) { renderTimers.set(key, setTimeout(run, 500)); return; }
+    renderTimers.delete(key);
+    fn();
+  };
+  renderTimers.set(key, setTimeout(run, 150));
+}
+let lastTypingAt = 0;
+document.addEventListener('input', () => { lastTypingAt = Date.now(); }, true);
+const isTyping = () => Date.now() - lastTypingAt < 2000;
+
+// ---------- 列表小图 ----------
+// 列表里只放系统缩好的小图，滚到看得见才去拿，拿过的记住。直接放原图的话，几十张就能吃掉 2GB 内存
+const THUMB_KEEP = 1500;
+const thumbCache = new Map();
+const thumbLoading = new Map();
+let thumbActive = 0;
+const thumbQueue = [];
+
+function thumbImg(filePath, attrs, size = 96) {
+  return `<img data-thumb="${escapeHtml(filePath)}" data-thumb-size="${size}" ${attrs} />`;
+}
+
+// 图片内容换了（重画、放大、调色）就忘掉旧的小图；不给路径就全忘掉
+function forgetThumb(filePath) {
+  for (const map of [thumbCache, thumbLoading]) {
+    if (!filePath) map.clear();
+    else for (const key of [...map.keys()]) if (key.endsWith(`|${filePath}`)) map.delete(key);
+  }
+}
+
+function pumpThumbs() {
+  while (thumbActive < 4 && thumbQueue.length) {
+    const job = thumbQueue.shift();
+    thumbActive += 1;
+    job().finally(() => { thumbActive -= 1; pumpThumbs(); });
+  }
+}
+
+function loadThumb(filePath, size) {
+  const key = `${size}|${filePath}`;
+  if (thumbLoading.has(key)) return thumbLoading.get(key);
+  const p = new Promise((resolve) => {
+    thumbQueue.push(async () => {
+      const url = await window.flowAPI.getThumb(filePath, size).catch(() => '');
+      if (thumbLoading.get(key) === p) {
+        thumbLoading.delete(key);
+        if (url) thumbCache.set(key, url);
+        if (thumbCache.size > THUMB_KEEP) thumbCache.delete(thumbCache.keys().next().value);
+      }
+      resolve(url || `${toFileUrl(filePath)}?t=${Date.now()}`);
+    });
+  });
+  thumbLoading.set(key, p);
+  pumpThumbs();
+  return p;
+}
+
+const thumbObserver = new IntersectionObserver((entries) => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue;
+    thumbObserver.unobserve(target);
+    loadThumb(target.dataset.thumb, Number(target.dataset.thumbSize)).then((url) => { if (target.isConnected) target.src = url; });
+  }
+}, { rootMargin: '200px' });
+
+function showThumbs(container) {
+  container.querySelectorAll('img[data-thumb]:not([src])').forEach((img) => {
+    const url = thumbCache.get(`${img.dataset.thumbSize}|${img.dataset.thumb}`);
+    if (url) img.src = url;
+    else thumbObserver.observe(img);
+  });
+}
+
+const LOG_KEEP = 500;
+function appendLog({ time, level, message, quiet }) {
   const box = document.getElementById('logs-container');
   const div = document.createElement('div');
   div.className = `log-line log-${level || 'info'}`;
   div.textContent = `[${time}] ${message}`;
   box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
-  if (level === 'error' && message) {
+  while (box.childElementCount > LOG_KEEP) box.firstElementChild.remove();
+  renderSoon('log-scroll', () => { box.scrollTop = box.scrollHeight; });
+  if (level === 'error' && message && !quiet) {
     showToast(message, true);
   }
 }
@@ -128,15 +217,15 @@ function appendLog({ time, level, message }) {
 function updateSidebarStats() {
   const now = Date.now();
   const accounts = state.config?.accounts || [];
-  const available = accounts.filter((a) => !a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now).length;
+  const available = accounts.filter((a) => !a.invalid && (!a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now)).length;
   document.getElementById('sidebar-acc-count').textContent = `${available} / ${accounts.length}`;
 
   const gptAccounts = state.config?.gptAccounts || [];
-  const gptAvail = gptAccounts.filter((a) => !a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now).length;
+  const gptAvail = gptAccounts.filter((a) => !a.invalid && (!a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now)).length;
   document.getElementById('sidebar-gpt-count').textContent = `${gptAvail} / ${gptAccounts.length}`;
 
   const geminiAccounts = state.config?.geminiAccounts || [];
-  const geminiAvail = geminiAccounts.filter((a) => !a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now).length;
+  const geminiAvail = geminiAccounts.filter((a) => !a.invalid && (!a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now)).length;
   document.getElementById('sidebar-gemini-count').textContent = `${geminiAvail} / ${geminiAccounts.length}`;
 }
 
@@ -159,7 +248,6 @@ function renderSettings() {
   syncFlowPageButtons();
   refreshMcpCard();
   window.flowAPI.getCloudInfo().then(showCloudInfo);
-  window.flowAPI.mcpReady(); // 配置已加载，可以接 AI 软件的指令了
   document.querySelectorAll('.chk-show-browser-sync').forEach((el) => {
     el.checked = Boolean(c.showBrowser);
   });
@@ -325,6 +413,7 @@ function renderGroups() {
     state.selectedGroupIds.add(first.id);
   }
 
+  const oldScroll = new Map([...container.querySelectorAll('.group-items[data-gid]')].map((el) => [el.dataset.gid, el.scrollTop]));
   container.innerHTML = '';
   const refMap = state.config.groupRefMap || {};
 
@@ -336,7 +425,7 @@ function renderGroups() {
     const selectedRowsCount = g.items.filter((it) => it.selected !== false).length;
     const refChipsHtml = (g.refImagePaths || []).map((p, idx) => {
       const nm = escapeHtml(p.split(/[/\\]/).pop() || '底图');
-      return `<div class="selected-ref-pill" style="max-width:140px;"><img src="${escapeHtml(toFileUrl(p))}" alt="${nm}" /><span>${nm}</span><button class="ref-chip-remove" data-ref-idx="${idx}" title="移除底图">✕</button></div>`;
+      return `<div class="selected-ref-pill" style="max-width:140px;">${thumbImg(p, `alt="${nm}"`)}<span>${nm}</span><button class="ref-chip-remove" data-ref-idx="${idx}" title="移除底图">✕</button></div>`;
     }).join('');
 
     const statsParts = [`共 ${g.items.length} 条`];
@@ -423,6 +512,7 @@ function renderGroups() {
     });
 
     const itemsBox = card.querySelector('.group-items');
+    itemsBox.dataset.gid = g.id;
     let bodyRendered = false;
     const renderGroupBody = () => {
       if (bodyRendered) return;
@@ -530,13 +620,13 @@ function renderGroups() {
           const labelMap = { pending: '待生成', running: '生成中', done: '已完成', failed: '失败' };
           const stText = labelMap[item.status || 'pending'] || item.status;
           const thumbHtml = item.filePath
-            ? `<img src="${escapeHtml(toFileUrl(item.filePath))}?t=${Date.now()}" style="width:28px;height:38px;object-fit:cover;border-radius:4px;cursor:pointer;vertical-align:middle;margin-right:4px;" title="点击打开成图" />`
+            ? thumbImg(item.filePath, 'style="width:28px;height:38px;object-fit:cover;border-radius:4px;cursor:pointer;vertical-align:middle;margin-right:4px;" title="点击打开成图"')
             : '';
           const isChecked = item.selected !== false;
           tr.innerHTML = `
             <td><label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" class="cell-check" ${isChecked ? 'checked' : ''} /><span class="muted">${rIdx + 1}</span></label></td>
             <td><input type="text" class="cell-input cell-seq" value="${escapeHtml(item.seq)}" /></td>
-            <td><input type="text" class="cell-input cell-prompt" value="${escapeHtml(item.prompt)}" /></td>
+            <td><input type="text" class="cell-input cell-prompt" value="${escapeHtml(item.prompt)}" />${item.status === 'failed' && item.errorMsg ? `<div class="fail-text" style="font-size:12px;padding:2px 6px;white-space:normal;">${escapeHtml(item.errorMsg)}</div>` : ''}</td>
             <td class="task-status st-${item.status || 'pending'}" style="text-align:left;width:105px;" title="${escapeHtml(item.status === 'failed' && item.errorMsg ? item.errorMsg : '')}">${thumbHtml}<span>${escapeHtml(stText)}</span></td>
             <td>
               <button class="btn small secondary cell-retry" title="重跑这一格" style="padding:2px 6px;">▶</button>
@@ -571,6 +661,7 @@ function renderGroups() {
           frag.appendChild(tr);
         });
         tbody.appendChild(frag);
+        showThumbs(tbody);
       }
     };
 
@@ -594,7 +685,7 @@ function renderGroups() {
     const displayName = boundPath ? boundPath.split(/[/\\]/).pop() : '';
     const safeName = escapeHtml(displayName);
     const thumbHtml = boundPath
-      ? `<img src="${escapeHtml(toFileUrl(boundPath))}" alt="${safeName}" /><span>${safeName}</span><button class="ref-chip-remove" title="移除底图">✕</button>`
+      ? `${thumbImg(boundPath, `alt="${safeName}"`)}<span>${safeName}</span><button class="ref-chip-remove" title="移除底图">✕</button>`
       : `<span class="ref-drop-label">+ 点击或拖入底图</span>`;
 
     const card = document.createElement('div');
@@ -671,6 +762,10 @@ function renderGroups() {
     });
 
     container.appendChild(card);
+  });
+  showThumbs(container);
+  container.querySelectorAll('.group-items[data-gid]').forEach((el) => {
+    if (oldScroll.get(el.dataset.gid)) el.scrollTop = oldScroll.get(el.dataset.gid);
   });
 }
 
@@ -762,12 +857,81 @@ async function init() {
     }
     schedulePersistBuiltinGroups();
   }
+  const back = await window.flowAPI.restoreSession();
+  if (back.snapshot) restoreSnapshot(back);
   renderGroups();
   renderGptPreview();
+  renderGptRefs();
   renderActiveLvBatch();
   updateSidebarStats();
   const sheetUrlInput = document.getElementById('gpt-sheet-url');
   if (sheetUrlInput && state.config.gptSheetUrl) sheetUrlInput.value = state.config.gptSheetUrl;
+  window.flowAPI.mcpReady(); // 任务都放好了，可以接 AI 软件的指令了
+  setInterval(saveSnapshot, 2000);
+}
+
+// ---------- 界面崩溃后接回来 ----------
+// 每 2 秒把任务交给主进程存在内存里（没变化就不交）。界面崩了重新加载时原样拿回来，再补上这期间的进度
+const SNAP_KEYS = ['builtinGroups', 'builtinGroupSeq', 'lvBatches', 'lvActiveBatchId', 'lvBatchSeq', 'gptRefPaths', 'gptTasks', 'failedItems'];
+const SNAP_INPUTS = ['gpt-input', 'gpt-folder-name'];
+let lastEventSeq = 0;
+let lastSnapshot = '';
+
+function noteEvent(ev) {
+  if (ev._n > lastEventSeq) lastEventSeq = ev._n;
+}
+
+function saveSnapshot() {
+  const snap = {
+    selectedGroupIds: [...state.selectedGroupIds],
+    liveFlowTasks: [...state.liveFlowTasks],
+    mcpJobs: [...state.mcpJobs],
+    heroTasks: [...lvHeroTaskBatchMap],
+    tab: document.querySelector('.nav-item[data-tab].active')?.dataset.tab,
+    inputs: SNAP_INPUTS.map((id) => [id, document.getElementById(id).value])
+  };
+  for (const k of SNAP_KEYS) snap[k] = state[k];
+  if (state.groups.length && state.groups.reduce((n, g) => n + (g.items || []).length, 0) < 3000) snap.groups = state.groups;
+  const data = JSON.stringify(snap);
+  if (data === lastSnapshot) return;
+  lastSnapshot = data;
+  window.flowAPI.saveSession({ seq: lastEventSeq, data });
+}
+
+function restoreSnapshot({ snapshot, seq, updates, images, logs, running }) {
+  const snap = JSON.parse(snapshot);
+  for (const k of [...SNAP_KEYS, 'groups']) if (snap[k] !== undefined) state[k] = snap[k];
+  state.selectedGroupIds = new Set(snap.selectedGroupIds);
+  state.liveFlowTasks = new Map(snap.liveFlowTasks);
+  state.mcpJobs = new Map(snap.mcpJobs);
+  snap.heroTasks.forEach(([k, v]) => lvHeroTaskBatchMap.set(k, v));
+  snap.inputs.forEach(([id, v]) => { document.getElementById(id).value = v; });
+  document.getElementById('logs-container').innerHTML = '';
+  logs.forEach((l) => appendLog({ ...l, quiet: true }));
+  [...updates.map((ev) => [ev, applyTaskUpdate]), ...images.map((ev) => [ev, applyGptImage])]
+    .sort((a, b) => a[0]._n - b[0]._n)
+    .forEach(([ev, apply]) => apply(ev));
+  lastEventSeq = seq;
+
+  // 出图一直在主进程里跑，这里只要把按钮和状态对上；已经跑完的，把卡在「生成中」的退回去
+  state.gptRunning = running.gpt;
+  if (running.gpt) {
+    document.getElementById('btn-gpt-stop').classList.remove('hidden');
+    document.getElementById('btn-gpt-start').textContent = '+ 追加到队列';
+    document.getElementById('btn-lv-gen-hero').classList.add('hidden');
+    document.getElementById('btn-lv-stop-gpt').classList.remove('hidden');
+  } else {
+    resetStuckRunning('gpt');
+  }
+  setFlowEngineRunning('flow', running.flow);
+  setFlowEngineRunning('gemini', running.gemini);
+  if (running.flow) {
+    document.getElementById('btn-lv-run-flow').classList.add('hidden');
+    document.getElementById('btn-lv-stop-flow').classList.remove('hidden');
+  }
+  for (const engine of ['flow', 'gemini']) if (!running[engine]) finishFlowEngine(engine);
+  if (snap.tab) document.querySelector(`.nav-item[data-tab="${snap.tab}"]`)?.click();
+  showToast('界面刚才出了问题，已经自动恢复，出图没有受影响');
 }
 
 document.getElementById('btn-new-builtin-group').addEventListener('click', () => {
@@ -1261,20 +1425,24 @@ document.getElementById('btn-clear-logs').addEventListener('click', () => {
 // 监听后端推送
 window.flowAPI.onLog(appendLog);
 
-window.flowAPI.onTaskUpdate(({ taskId, status, info }) => {
+window.flowAPI.onTaskUpdate((ev) => { noteEvent(ev); applyTaskUpdate(ev); });
+
+function applyTaskUpdate({ taskId, status, info }) {
+  if (status === 'done' && info) forgetThumb(info);
   const gptItem = state.gptTasks.find((t) => t.id === taskId);
   if (gptItem) {
     gptItem.status = status;
     if (status === 'done' && info) gptItem.filePath = info;
-    renderGptPreview();
+    gptItem.errorMsg = status === 'failed' ? info || '生图失败' : '';
+    renderSoon('gpt', renderGptPreview);
   }
   for (const batch of state.lvBatches) {
     const lvItem = batch.shots.find((t) => t.id === taskId);
     if (lvItem) {
       lvItem.status = status;
       if (status === 'done' && info) lvItem.filePath = info;
-      renderLvBatchTabs();
-      if (batch.id === state.lvActiveBatchId) renderLvShots();
+      lvItem.errorMsg = status === 'failed' ? info || '生图失败' : '';
+      renderSoon('lv', () => { renderLvBatchTabs(); renderLvShots(); });
       break;
     }
   }
@@ -1295,17 +1463,18 @@ window.flowAPI.onTaskUpdate(({ taskId, status, info }) => {
         cell.errorMsg = '';
       }
       schedulePersistBuiltinGroups();
-      renderGroups();
+      renderSoon('groups', renderGroups, isTyping);
       break;
     }
   }
   const row = document.getElementById(`task-row-${taskId}`);
   if (row) {
     const labelMap = { running: '生成中', done: '已完成', failed: '失败' };
-    row.querySelector('.task-status').textContent = labelMap[status] || status;
-    row.querySelector('.task-status').className = `task-status st-${status}`;
+    const cell = row.querySelector('.task-status');
+    (cell.querySelector('span') || cell).textContent = labelMap[status] || status;
+    cell.className = `task-status st-${status}`;
   }
-});
+}
 
 window.flowAPI.onAccountsUpdated((accounts) => {
   state.config.accounts = accounts;
@@ -1354,6 +1523,7 @@ function resetStuckRunning(engine) {
 
 window.flowAPI.onStateChange((ev) => {
   if (/login-(window-)?closed$/.test(ev.type)) nextBulkLogin(ev.accountId);
+  if (ev.stopReason) showToast(ev.stopReason, true);
   if (ev.type === 'batch-finished') {
     finishFlowEngine('flow');
     document.getElementById('btn-lv-stop-flow').classList.add('hidden');
@@ -1381,12 +1551,15 @@ window.flowAPI.onGeminiAccountsUpdated((list) => {
   renderWebPool('gemini');
 });
 
-window.flowAPI.onGptImageReady(({ taskId, seq, filePath }) => {
+window.flowAPI.onGptImageReady((ev) => { noteEvent(ev); applyGptImage(ev); });
+
+function applyGptImage({ taskId, seq, filePath }) {
+  forgetThumb(filePath);
   const gptItem = state.gptTasks.find((t) => t.id === taskId);
   if (gptItem) {
     gptItem.status = 'done';
     gptItem.filePath = filePath;
-    renderGptPreview();
+    renderSoon('gpt', renderGptPreview);
   }
   if (String(taskId).startsWith('lv_hero_')) {
     const targetBatchId = lvHeroTaskBatchMap.get(taskId) || state.lvActiveBatchId;
@@ -1400,7 +1573,7 @@ window.flowAPI.onGptImageReady(({ taskId, seq, filePath }) => {
       renderLvHeroGallery();
     }
   }
-});
+}
 
 // ---------------- 粘贴词智能拆条逻辑 ----------------
 function parsePastedPrompts(rawText) {
@@ -1872,7 +2045,7 @@ function renderLvInitRefs() {
     const chip = document.createElement('div');
     chip.className = 'selected-ref-pill';
     chip.style.maxWidth = '190px';
-    chip.innerHTML = `<img src="${escapeHtml(toFileUrl(filePath))}" alt="${escapeHtml(fileName)}" /><span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
+    chip.innerHTML = `${thumbImg(filePath, `alt="${escapeHtml(fileName)}"`)}<span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
     chip.querySelector('.ref-chip-remove').addEventListener('click', (e) => {
       e.stopPropagation();
       batch.initRefPaths.splice(idx, 1);
@@ -1880,6 +2053,7 @@ function renderLvInitRefs() {
     });
     listEl.appendChild(chip);
   });
+  showThumbs(listEl);
 }
 
 function renderLvShots() {
@@ -1910,13 +2084,13 @@ function renderLvShots() {
     };
     const statusLabel = labelMap[shot.status || 'pending'] || shot.status;
     const thumbHtml = shot.filePath
-      ? `<img src="${escapeHtml(toFileUrl(shot.filePath))}?t=${Date.now()}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" title="点击打开成图" />`
+      ? thumbImg(shot.filePath, 'style="width:36px;height:48px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" title="点击打开成图"')
       : '';
     row.innerHTML = `
       <input type="radio" name="lv-hero-radio" ${checked} title="设为 GPT 首图镜头" />
       ${thumbHtml}
       <span class="task-seq" style="width:110px;">${escapeHtml(shot.seq)}</span>
-      <span class="task-prompt" style="cursor:pointer;" title="点击查看或修改提示词\n${escapeHtml(shot.prompt)}">${escapeHtml(shot.prompt)}</span>
+      <span class="task-prompt" style="cursor:pointer;" title="点击查看或修改提示词\n${escapeHtml(shot.prompt)}">${shot.status === 'failed' && shot.errorMsg ? `<span class="fail-text">失败原因：${escapeHtml(shot.errorMsg)}</span> · ` : ''}${escapeHtml(shot.prompt)}</span>
       <span class="task-status st-${shot.status || 'pending'}">${statusLabel}</span>
       <button class="btn secondary small" data-act="edit" title="查看/修改提示词" style="padding:3px 8px;flex-shrink:0;">编辑</button>
       <button class="btn danger small" data-act="del" title="删除此镜头" style="padding:3px 8px;flex-shrink:0;">✕</button>
@@ -1938,6 +2112,7 @@ function renderLvShots() {
     });
     list.appendChild(row);
   });
+  showThumbs(list);
 }
 
 function toggleLvHeroSelection(filePath) {
@@ -1967,7 +2142,7 @@ function renderLvHeroGallery() {
         <button data-act="zoom" title="查看大图">⤢</button>
         <button data-act="remove" title="移除备选">✕</button>
       </div>
-      <img src="${escapeHtml(toFileUrl(item.filePath))}?t=${Date.now()}" alt="${escapeHtml(item.seq)}" />
+      ${thumbImg(item.filePath, `alt="${escapeHtml(item.seq)}"`, 320)}
       <div title="${escapeHtml(item.seq)}">${escapeHtml(item.seq)}</div>
     `;
     el.querySelector('.lv-hero-check').addEventListener('change', (e) => {
@@ -2004,6 +2179,7 @@ function renderLvHeroGallery() {
     });
     gallery.appendChild(el);
   });
+  showThumbs(gallery);
 }
 
 function addLocalHeroCandidate(filePath, label) {
@@ -2230,15 +2406,16 @@ function renderGptPreview() {
     row.id = `task-row-${t.id}`;
     const labelMap = { pending: '待生成', running: '生成中', done: '已完成', failed: '失败' };
     const statusLabel = labelMap[t.status || 'pending'] || t.status;
+    const failText = t.status === 'failed' ? t.errorMsg || '' : '';
     const thumbHtml = t.filePath
-      ? `<img src="${escapeHtml(toFileUrl(t.filePath))}?t=${Date.now()}" title="点击打开大图" style="width:32px;height:32px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;" />`
+      ? thumbImg(t.filePath, 'title="点击打开大图" style="width:32px;height:32px;object-fit:cover;border-radius:6px;cursor:pointer;flex-shrink:0;"')
       : '';
 
     row.innerHTML = `
       ${thumbHtml}
       <span class="task-seq" style="width:150px;" title="${escapeHtml(t.seq)}">${escapeHtml(t.seq)}</span>
-      <span class="task-prompt" style="cursor:pointer;" title="点击查看/编辑完整提示词">${escapeHtml(t.prompt)}</span>
-      <span class="task-status st-${t.status || 'pending'}" style="width:70px;">${statusLabel}</span>
+      <span class="task-prompt" style="cursor:pointer;" title="${failText ? escapeHtml(`失败原因：${failText}\n`) : ''}点击查看/编辑完整提示词">${failText ? `<span class="fail-text">失败原因：${escapeHtml(failText)}</span> · ` : ''}${escapeHtml(t.prompt)}</span>
+      <span class="task-status st-${t.status || 'pending'}" style="width:70px;" title="${escapeHtml(failText)}">${statusLabel}</span>
       <button class="btn small secondary" data-act="edit" title="查看/修改词">编辑</button>
       <button class="btn small danger" data-act="del" title="移除此条">✕</button>
     `;
@@ -2258,6 +2435,7 @@ function renderGptPreview() {
     list.appendChild(row);
   });
   schedulePersistGptTasks();
+  showThumbs(list);
 }
 
 let editingPromptListType = 'gpt';
@@ -2353,7 +2531,7 @@ function renderGptRefs() {
     const chip = document.createElement('div');
     chip.className = 'selected-ref-pill';
     chip.style.maxWidth = '190px';
-    chip.innerHTML = `<img src="${escapeHtml(toFileUrl(filePath))}" alt="${escapeHtml(fileName)}" /><span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
+    chip.innerHTML = `${thumbImg(filePath, `alt="${escapeHtml(fileName)}"`)}<span>${escapeHtml(fileName)}</span><button class="ref-chip-remove" title="移除">✕</button>`;
     chip.querySelector('.ref-chip-remove').addEventListener('click', (e) => {
       e.stopPropagation();
       state.gptRefPaths.splice(idx, 1);
@@ -2361,6 +2539,7 @@ function renderGptRefs() {
     });
     listEl.appendChild(chip);
   });
+  showThumbs(listEl);
 }
 
 const gptRefPill = document.getElementById('gpt-ref-pill');
@@ -3661,7 +3840,7 @@ function renderRenamePreview() {
     const row = document.createElement('div');
     row.className = 'task-row';
     row.innerHTML = `
-      <img loading="lazy" src="${escapeHtml(toFileUrl(image.oldPath))}?t=${image.mtime}" style="width:36px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;" />
+      ${thumbImg(image.oldPath, 'style="width:36px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;"')}
       <span class="task-prompt" title="${escapeHtml(image.oldName)}">${escapeHtml(image.oldName)}</span>
       <span style="color:var(--muted);flex-shrink:0;">→</span>
       ${renameNewHtml(image)}
@@ -3675,9 +3854,11 @@ function renderRenamePreview() {
     frag.appendChild(more);
   }
   list.appendChild(frag);
+  showThumbs(list);
 }
 
 async function loadRenameRoots(roots) {
+  forgetThumb(); // 改名后同一个路径可能已经是另一张图
   if (!roots || roots.length === 0) return;
   const id = ++renameScanId;
   const res = await window.flowAPI.scanRename(roots);
@@ -4089,6 +4270,7 @@ async function undoLastColorBatch() {
   const res = await window.flowAPI.undoColorBatch();
   if (res.restored > 0) {
     showToast(`已撤销上次调色！恢复/还原了 ${res.restored} 张图片`);
+    forgetThumb();
     updateColorPreview();
     renderLvHeroGallery();
   } else {
@@ -4145,6 +4327,7 @@ async function applyColorToAllFiles() {
       });
     }
     showToast(`批量调色完成！共处理 ${okCount} 张图片（${saveAsCopy ? '已生成 _副本' : '已覆盖原图，可点「撤销」恢复'}）`);
+    forgetThumb();
     updateColorPreview();
     renderLvHeroGallery();
   } catch (err) {
@@ -4316,7 +4499,8 @@ window.flowAPI.onGptImageUpscaled(({ taskId, filePath }) => {
   const t = state.gptTasks.find((x) => x.id === taskId);
   if (!t || t.filePath !== filePath) return;
   const img = document.querySelector(`#task-row-${CSS.escape(taskId)} img`);
-  if (img) img.src = `${toFileUrl(filePath)}?t=${Date.now()}`;
+  forgetThumb(filePath);
+  if (img) loadThumb(filePath, 96).then((url) => { img.src = url; });
 });
 
 document.querySelectorAll('.chk-show-browser-sync').forEach((el) => {
@@ -4537,7 +4721,7 @@ async function refreshMcpCard() {
   // 用 Windows 自带的 PowerShell 传话，不需要额外装 Node.js
   // Windows 用自带的 PowerShell；Mac 用 Node.js 运行传话脚本（需要先装 Node.js）
   const server = info.platform === 'win32'
-    ? { command: 'powershell', args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', info.psScript] }
+    ? { command: info.psExe, args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', info.psScript] }
     : { command: 'node', args: [info.nodeScript] };
   const client = document.getElementById('mcp-client').value;
   const tips = {

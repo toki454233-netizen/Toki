@@ -1,7 +1,7 @@
 {
   "name": "toki",
   "productName": "Toki",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Toki：Google Flow / ChatGPT 多号批量出图桌面软件",
   "main": "src/main.js",
   "scripts": {

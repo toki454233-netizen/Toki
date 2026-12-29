@@ -135,7 +135,7 @@ async function moveProfiles({ from, to, ids, commit }) {
       await rename(j.temp, j.dest);
       j.placed = true;
     }
-    commit();
+    await commit();
   } catch (e) {
     for (const j of jobs) {
       await rm(j.temp).catch(() => {});

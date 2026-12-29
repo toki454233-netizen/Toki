@@ -1,5 +1,8 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// 主进程靠这个知道界面没有卡死
+ipcRenderer.on('session:ping', () => ipcRenderer.send('session:pong'));
+
 contextBridge.exposeInMainWorld('flowAPI', {
   windowMinimize: () => ipcRenderer.send('win:minimize'),
   windowMaximize: () => ipcRenderer.send('win:maximize'),
@@ -23,6 +26,10 @@ contextBridge.exposeInMainWorld('flowAPI', {
   renameUndoCount: () => ipcRenderer.invoke('files:rename-undo-count'),
   saveImageBuffer: (payload) => ipcRenderer.invoke('files:save-image', payload),
   undoColorBatch: () => ipcRenderer.invoke('files:color-undo'),
+  getThumb: (filePath, size) => ipcRenderer.invoke('image:thumb', filePath, size),
+  saveSession: (payload) => ipcRenderer.send('session:save', payload),
+  dialogOpen: (open) => ipcRenderer.send('session:dialog', open),
+  restoreSession: () => ipcRenderer.invoke('session:restore'),
   openPath: (targetPath) => ipcRenderer.invoke('shell:open-path', targetPath),
 
   fetchSheetTasks: (params) => ipcRenderer.invoke('sheets:fetch', params),

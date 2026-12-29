@@ -101,4 +101,47 @@ function write(file, cfg) {
   atomicWrite(file, text);
 }
 
-module.exports = { read, write };
+// 下面是不占主线程的写法：规则和 write 一样，只是等硬盘的时候窗口照样能动。同一时间只能有一个在写
+async function retryAsync(fn) {
+  for (let i = 0; ; i += 1) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= 8 || !['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+      await new Promise((r) => setTimeout(r, 40 * (i + 1)));
+    }
+  }
+}
+
+async function atomicWriteAsync(file, text) {
+  const tmp = `${file}.tmp`;
+  const fh = await retryAsync(() => fs.promises.open(tmp, 'w'));
+  try {
+    await fh.writeFile(text, 'utf-8');
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await retryAsync(() => fs.promises.rename(tmp, file));
+}
+
+async function writeAsync(file, cfg) {
+  const text = JSON.stringify(cfg, null, 2);
+  let old = null;
+  try {
+    old = JSON.parse((await retryAsync(() => fs.promises.readFile(file, 'utf-8'))).replace(/^\uFEFF/, ''));
+    if (!old || typeof old !== 'object' || Array.isArray(old)) old = null;
+  } catch {}
+  if (old) {
+    const oldText = JSON.stringify(old, null, 2);
+    if (oldText === text) return;
+    if (countAccounts(cfg) < countAccounts(old)) {
+      await atomicWriteAsync(path.join(path.dirname(file), `config.backup-${Date.now()}.json`), oldText);
+      for (const f of snapshots(file).slice(KEEP_SNAPSHOTS)) await fs.promises.rm(f, { force: true }).catch(() => {});
+    }
+    await atomicWriteAsync(`${file}.bak`, oldText);
+  }
+  await atomicWriteAsync(file, text);
+}
+
+module.exports = { read, write, writeAsync };

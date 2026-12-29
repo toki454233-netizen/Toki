@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
+const { noAccountText } = require('./limitText');
 
 const FLOW_URL = 'https://labs.google/fx/tools/flow';
 
@@ -345,11 +346,11 @@ class FlowAutomationManager {
       const safeId = String(accountId || '').trim();
       const dir = path.resolve(String(userDataDir || ''));
       if (process.platform === 'win32' && /^[a-zA-Z0-9_-]+$/.test(safeId) && userDataDir) {
-        const { execFileSync } = require('child_process');
+        const { execFile: run } = require('child_process');
         // 只结束「用户数据目录正好是这个账号目录」的残留 chrome.exe：
         // 精确匹配完整路径且路径后必须是引号/空格/结尾，acc_1 不会误伤 acc_12，也绝不影响用户自己的日常 Chrome。
         // 路径通过环境变量传入，不拼进命令里。
-        execFileSync(
+        await new Promise((resolve) => run(
           'powershell',
           [
             '-NoProfile',
@@ -357,8 +358,9 @@ class FlowAutomationManager {
             '-Command',
             `$p = [regex]::Escape($env:TOKI_PROFILE_DIR) + '(["\\s]|$)'; Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.CommandLine -match ('--user-data-dir="?' + $p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
           ],
-          { stdio: 'ignore', timeout: 5000, windowsHide: true, env: { ...process.env, TOKI_PROFILE_DIR: dir } }
-        );
+          { timeout: 5000, windowsHide: true, env: { ...process.env, TOKI_PROFILE_DIR: dir } },
+          () => resolve() // 失败也继续，下面还会清锁
+        ));
       }
     } catch {}
     for (const lockName of ['lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
@@ -900,7 +902,8 @@ class FlowAutomationManager {
           src: img ? img.getAttribute('src') || '' : '',
           pending,
           failed,
-          unusual
+          unusual,
+          why: failed ? txt.replace(/\s+/g, ' ').slice(0, 100) : ''
         };
       });
     }).catch(() => []);
@@ -987,7 +990,9 @@ class FlowAutomationManager {
 
     const unusual = failedNew > 0 && tiles.some((t) => t.failed && t.unusual);
     const settled = newDone.length >= submitted.length * count || (pendingNew <= 0 && newDone.length + Math.max(0, failedNew) >= submitted.length * count);
-    return { byTask, settled, unusual, usedOrderFallback, pendingNew, newDoneCount: newDone.length };
+    // 没画成的词：把失败卡片上写的原因带回去
+    const why = submitted.map((task) => (tiles.find((t) => t.failed && !t.unusual && same(norm(t.aria), norm(task.prompt))) || {}).why || '');
+    return { byTask, settled, unusual, usedOrderFallback, why, pendingNew, newDoneCount: newDone.length };
   }
 
   /**
@@ -1085,7 +1090,7 @@ class FlowAutomationManager {
     if (!r || !r.image) return { error: ((r && r.error) || '2K 接口没有返回图片') + (r && r.shape ? `；返回内容：${r.shape}` : '') };
     let buf;
     const s = String(r.image);
-    if (/^https?:\/\//i.test(s)) {
+    if (/^https:\/\//i.test(s)) {
       const res = await context.request.get(s, { timeout: 60000 }).catch((e) => ({ err: e }));
       if (res.err || !res.ok()) return { error: res.err ? res.err.message : `2K 地址返回 HTTP ${res.status()}` };
       buf = await res.body();
@@ -1118,7 +1123,7 @@ class FlowAutomationManager {
       if (refused || stopCheck()) { left.push(it); continue; }
       const r = await this.fetch2KViaApi(page, it.mediaId, context, 60000);
       if (r.buf && Math.max(r.size.w, r.size.h) >= 2000) {
-        fs.writeFileSync(it.outFile, r.buf);
+        await fs.promises.writeFile(it.outFile, r.buf);
         this.log('success', `${it.label} 已补成 2K（${r.size.w}×${r.size.h}）`);
       } else {
         refused = isUnusual(r.error);
@@ -1157,7 +1162,7 @@ class FlowAutomationManager {
       if (!it.saved || it.method !== '1K' || !it.mediaId || it.no2K || it.refused) continue;
       const r = await this.fetch2KViaApi(page, it.mediaId, context, 60000);
       if (r.buf && Math.max(r.size.w, r.size.h) >= 2000) {
-        fs.writeFileSync(it.outFile, r.buf);
+        await fs.promises.writeFile(it.outFile, r.buf);
         it.method = '2K';
         it.dims = `${r.size.w}×${r.size.h}`;
         this.log('info', `${it.label} 已补成 2K（${it.dims}）`);
@@ -1201,7 +1206,7 @@ class FlowAutomationManager {
         r = await this.fetch2KViaApi(page, it.mediaId, context);
       }
       if (r.buf) {
-        fs.writeFileSync(it.outFile, r.buf);
+        await fs.promises.writeFile(it.outFile, r.buf);
         it.saved = true;
         it.method = '2K';
         it.dims = `${r.size.w}×${r.size.h}`;
@@ -1256,7 +1261,7 @@ class FlowAutomationManager {
       if ((hookMissingLogged || it.directFailed) && it.mediaId) {
         const r = await this.fetch2KViaApi(page, it.mediaId, context);
         if (r.buf) {
-          fs.writeFileSync(it.outFile, r.buf);
+          await fs.promises.writeFile(it.outFile, r.buf);
           it.saved = true;
           it.method = '2K';
           it.dims = `${r.size.w}×${r.size.h}`;
@@ -1471,7 +1476,7 @@ class FlowAutomationManager {
     if (!res.ok()) throw new Error(`原图地址返回 HTTP ${res.status()}`);
     const buf = await res.body();
     if (buf.length < 20000) throw new Error('原图文件过小');
-    fs.writeFileSync(targetFile, buf);
+    await fs.promises.writeFile(targetFile, buf);
     return buf.length;
   }
 
@@ -1590,7 +1595,7 @@ class FlowAutomationManager {
         const b64 = imgDataUrl.split('base64,')[1];
         const buf = Buffer.from(b64, 'base64');
         if (buf.length > 5000) {
-          fs.writeFileSync(targetFile, buf);
+          await fs.promises.writeFile(targetFile, buf);
           this.log('warn', `下载菜单超时，已直接保存卡片图片 -> ${targetFile}`);
           return;
         }
@@ -1679,6 +1684,7 @@ class FlowAutomationManager {
     onTaskUpdate,
     onTaskFailed,
     onAccountSuccess,
+    onAccountInvalid,
     onAccountCooldown
   }) {
     if (this.isRunning) {
@@ -1701,7 +1707,9 @@ class FlowAutomationManager {
 
     if (accountPool.length === 0) {
       this.isRunning = false;
-      throw new Error('没有可用的 Flow 账号（全部处于冷却中或未添加）');
+      const reason = noAccountText('Flow', accounts, '在冷却');
+      tasks.forEach((t) => onTaskUpdate(t.id, 'failed', reason));
+      throw Object.assign(new Error(reason), { noAccounts: true });
     }
 
     this.pendingTasks = [];
@@ -1750,13 +1758,26 @@ class FlowAutomationManager {
       return found || null;
     };
 
+    const whyNoAccount = () => noAccountText('Flow', accounts.map((a) => accountPool.find((x) => x.id === a.id) || a), '在冷却');
+    let stopReason = '';
+
+    // 号打不开：这一批不再用它；没登录的顺便标成失效，下一批直接跳过
+    const dropAccount = (acc, err) => {
+      acc.cooled = true;
+      acc.busy = false;
+      if (!err || !/^账号未登录/.test(err.message)) return;
+      acc.invalid = true;
+      if (onAccountInvalid) onAccountInvalid(acc.id);
+    };
+    let aliveWorkers = workerCount;
+
     // 同一批只领同一组、同一套底图的词，防止两组混在一批里导致图和文件名对错号
     const taskSig = (t) => `${t.groupLabel || ''}||${t.noRef ? '__noref__' : (t.refImagePaths || []).join('|')}`;
 
     const runWorker = async (workerIdx) => {
       if (workerIdx > 0) await sleep(workerIdx * 500);
       let currentAccount = pickFreeAccount();
-      if (!currentAccount) return;
+      if (!currentAccount) { aliveWorkers -= 1; return; }
       let context = null;
       let page = null;
       let consecutiveUnusual = 0;
@@ -1776,6 +1797,7 @@ class FlowAutomationManager {
           this.activeContexts.delete(context);
           await context.close().catch(() => {});
         }
+        await acc.closing; // 这个号刚在别的通道用完、还没关好，等它关好再开
         this.log('info', `[通道${workerIdx + 1}] 启动账号 [${acc.name}] 浏览器（${headless ? '后台静默' : '弹出窗口'}）...`);
         context = await this.launchPersistent(acc, headless);
         if (stopped()) {
@@ -1808,17 +1830,29 @@ class FlowAutomationManager {
           } catch (openErr) {
             if (String(openErr.message).startsWith('MODEL_MISMATCH')) throw openErr;
             this.log('error', `[通道${workerIdx + 1}] 账号 [${next.name}] 启动失败: ${openErr.message}，继续尝试下一个可用账号...`);
-            next.cooled = true;
-            next.busy = false;
+            dropAccount(next, openErr);
             next = pickFreeAccount([next.id]);
           }
         }
         return false;
       };
 
-      // 刷新恢复工作区：失败只记日志，交给外层重试计数，不让异常冲出本通道
+      // 没号可换时：还有别的通道在跑就把没出的词交给它们，返回 true
+      const handOver = (left) => {
+        if (aliveWorkers <= 1 || stopped()) return false;
+        left.forEach((t) => {
+          delete t.__media; // 换了号就看不到原来那个号里的图了
+          onTaskUpdate(t.id, 'pending');
+        });
+        this.pendingTasks.push(...left);
+        this.log('warn', `[通道${workerIdx + 1}] 没有空闲的号可换，${left.length} 个词交给其他通道，本通道退出。`);
+        return true;
+      };
+
+      // 刷新恢复工作区：失败只记日志并返回原因，交给外层处理，不让异常冲出本通道
       const reloadWorkspace = async (waitMs) => {
         try {
+          if (page.isClosed()) throw new Error('出图窗口被关掉或崩溃了');
           await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
           await sleep(waitMs);
           await this.dismissRewardPopup(page);
@@ -1828,7 +1862,9 @@ class FlowAutomationManager {
         } catch (reloadErr) {
           if (String(reloadErr.message).startsWith('MODEL_MISMATCH')) throw reloadErr;
           this.log('warn', `[通道${workerIdx + 1}] 刷新恢复工作区失败: ${reloadErr.message}`);
+          return reloadErr;
         }
+        return null;
       };
 
       try {
@@ -1842,8 +1878,7 @@ class FlowAutomationManager {
               return;
             }
             this.log('error', `[通道${workerIdx + 1}] 账号 [${currentAccount.name}] 启动失败: ${openErr.message}，自动切换下一个可用账号...`);
-            currentAccount.cooled = true;
-            currentAccount.busy = false;
+            dropAccount(currentAccount, openErr);
             currentAccount = pickFreeAccount([currentAccount.id]);
           }
         }
@@ -1869,6 +1904,7 @@ class FlowAutomationManager {
           this.log('info', `>>> [通道${workerIdx + 1} · ${currentAccount.name}] 领取批次 (${start + 1} ~ ${start + chunk.length} / 共 ${this.pendingTasks.length} 条)`);
 
           let chunkDone = false;
+          let handed = false;
           let chunkRetries = 0;
           let lastFailCode = 'UNKNOWN';
           let lastFailText = '重试超限';
@@ -1879,7 +1915,7 @@ class FlowAutomationManager {
           let resumeWait = null;
           let resumeCount = 0;
 
-          while (!chunkDone && chunkRetries < 4 && !stopped()) {
+          while (!chunkDone && chunkRetries < 3 && !stopped()) {
             let beforeIds;
             const submitted = [];
             const resuming = Boolean(resumeWait);
@@ -1981,6 +2017,7 @@ class FlowAutomationManager {
               submitted.forEach((task, s) => {
                 const found = mapping.byTask[s] || [];
                 if (found.length) task.__media = found;
+                else if (mapping.why && mapping.why[s]) task.__why = mapping.why[s];
               });
               }
 
@@ -2063,9 +2100,11 @@ class FlowAutomationManager {
                 this.log('warn', `[通道${workerIdx + 1}] 账号 [${currentAccount.name}] 已达用量限额，自动冷却 24h 并尝试切号...`);
                 currentAccount.cooled = true;
                 currentAccount.busy = false;
+                currentAccount.cooldownUntil = new Date(Date.now() + (currentAccount.cooldownHours || 24) * 3600 * 1000);
                 onAccountCooldown(currentAccount.id, currentAccount.cooldownHours || 24, 'quota');
                 if (!(await switchAccount(currentAccount.id))) {
-                  this.log('error', `[通道${workerIdx + 1}] 无更多空闲可用 Flow 账号，停止本通道（剩余任务交由其他正常通道继续）。`);
+                  handed = handOver(todo);
+                  if (!handed) this.log('error', `[通道${workerIdx + 1}] 无更多空闲可用 Flow 账号，停止本通道（剩余任务交由其他正常通道继续）。`);
                   noMoreAccounts = true;
                   break;
                 }
@@ -2092,9 +2131,11 @@ class FlowAutomationManager {
                 this.log('warn', `[通道${workerIdx + 1}] 账号 [${currentAccount.name}] 连续 3 次刷新仍触发异常活动，暂时停止该号并尝试切换下一个账号...`);
                 currentAccount.cooled = true;
                 currentAccount.busy = false;
+                currentAccount.cooldownUntil = new Date(Date.now() + Math.max(0.25, Number(unusualCooldownHours) || 1) * 3600 * 1000);
                 onAccountCooldown(currentAccount.id, Math.max(0.25, Number(unusualCooldownHours) || 1), 'unusual');
                 if (!(await switchAccount(currentAccount.id))) {
-                  this.log('error', `[通道${workerIdx + 1}] 无更多可用 Flow 账号，已暂停本通道。`);
+                  handed = handOver(todo);
+                  if (!handed) this.log('error', `[通道${workerIdx + 1}] 无更多可用 Flow 账号，已暂停本通道。`);
                   noMoreAccounts = true;
                   break;
                 }
@@ -2113,21 +2154,44 @@ class FlowAutomationManager {
               chunkRetries += 1;
               lastFailCode = err.message.includes('TIMEOUT') ? 'DOWNLOAD_TIMEOUT' : 'EXEC_ERROR';
               lastFailText = err.message;
-              this.log('warn', `[${currentAccount.name}] 本批异常 (${chunkRetries}/4): ${err.message}`);
-              if (chunkRetries >= 2 && chunkRetries < 4 && !stopped()) {
+              this.log('warn', `[${currentAccount.name}] 本批异常 (${chunkRetries}/3): ${err.message}`);
+              const lostPage = page.isClosed() || !page.url().includes('/project/'); // 掉登录会被踢出项目页
+              if ((lostPage || chunkRetries >= 2) && chunkRetries < 3 && !stopped()) {
                 this.log('info', `[${currentAccount.name}] 正在刷新页面恢复工作区后重试...`);
-                await reloadWorkspace(2500);
+                const badErr = await reloadWorkspace(2500);
+                // 刷新也回不去 = 这个号出问题了（掉登录、窗口没了），换号继续
+                if (badErr && !stopped() && (aliveWorkers > 1 || accountPool.some((a) => !a.busy && !a.cooled))) {
+                  this.log('warn', `[${currentAccount.name}] 这个号用不了（${badErr.message}），跳过它换下一个号`);
+                  lastFailText = badErr.message;
+                  dropAccount(currentAccount, badErr);
+                  if (await switchAccount(currentAccount.id)) {
+                    todo.forEach((t) => { delete t.__media; });
+                    chunkRetries = 0;
+                    consecutiveUnusual = 0;
+                    continue;
+                  }
+                  handed = handOver(todo);
+                  noMoreAccounts = true;
+                  break;
+                }
               } else {
                 await sleep(2000);
               }
             }
           }
 
-          if (!chunkDone && !stopped()) {
+          if (!chunkDone && !handed && !stopped()) {
+            if (noMoreAccounts) lastFailText = whyNoAccount();
+            const triedOut = !noMoreAccounts && /^DOWNLOAD_/.test(lastFailCode);
+            if (triedOut) this.log('warn', `${todo.map((t) => t.seq).join('、')} 试了 3 次都没成功，跳过，继续后面的词`);
             todo.forEach((t) => {
-              onTaskUpdate(t.id, 'failed', lastFailText);
+              const hasImage = t.__media && t.__media.length;
+              const reasonText = !triedOut ? (lastFailCode === 'EXEC_ERROR' && !noMoreAccounts ? `试了 3 次都失败：${lastFailText}` : lastFailText)
+                : hasImage ? '图画出来了，但试了 3 次都没下载下来（可到 Flow 网页里手动保存）'
+                  : `词的问题：试了 3 次 Flow 都没画出来${t.__why ? `，它显示：${t.__why}` : ''}`;
+              onTaskUpdate(t.id, 'failed', reasonText);
               if (onTaskFailed) {
-                onTaskFailed({ task: t, reasonCode: lastFailCode, reasonText: lastFailText, accountId: currentAccount.id, accountName: currentAccount.name, engine: 'flow' });
+                onTaskFailed({ task: t, reasonCode: lastFailCode, reasonText, accountId: currentAccount.id, accountName: currentAccount.name, engine: 'flow' });
               }
             });
           }
@@ -2141,10 +2205,13 @@ class FlowAutomationManager {
           inflightChunk.forEach((t) => onTaskUpdate(t.id, 'failed', `通道异常中断: ${fatalMsg}`));
         }
       } finally {
+        aliveWorkers -= 1;
         if (currentAccount) currentAccount.busy = false;
         if (context) {
           this.activeContexts.delete(context);
-          await context.close().catch(() => {});
+          const closing = context.close().catch(() => {});
+          if (currentAccount) currentAccount.closing = closing;
+          await closing;
         }
       }
     };
@@ -2154,14 +2221,22 @@ class FlowAutomationManager {
       await this.currentRunPromise;
       if (!stopped() && this.queueIndex < this.pendingTasks.length) {
         const left = this.pendingTasks.length - this.queueIndex;
-        this.log('warn', `所有通道都已退出，还有 ${left} 条没领到，保持「待生成」，换好号或处理完问题后点 ▶ 运行 即可接着跑。`);
+        if (accountPool.every((a) => a.cooled)) {
+          const rest = this.pendingTasks.slice(this.queueIndex);
+          this.queueIndex = this.pendingTasks.length;
+          this.log('error', `${whyNoAccount()}。剩下 ${left} 条没出，已标为失败，等有号了再点 ▶ 运行。`);
+          rest.forEach((t) => onTaskUpdate(t.id, 'failed', whyNoAccount()));
+        } else {
+          this.log('warn', `所有通道都已退出，还有 ${left} 条没领到，保持「待生成」，换好号或处理完问题后点 ▶ 运行 即可接着跑。`);
+        }
       }
+      if (!stopped() && accountPool.every((a) => a.cooled)) stopReason = whyNoAccount();
     } finally {
       // 只有当前这一轮才能宣布结束（老的那轮晚退出时不会把新一轮的状态冲掉）
       if (this.runId === runId) {
         this.activeContexts.clear();
         this.isRunning = false;
-        this.onStateChange({ type: 'batch-finished' });
+        this.onStateChange({ type: 'batch-finished', stopReason });
       }
     }
   }

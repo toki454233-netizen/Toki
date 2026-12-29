@@ -38,4 +38,25 @@ function limitError(text) {
   return Object.assign(new Error('GPT_LIMIT'), { limitText, resetAt: parseResetTime(limitText) });
 }
 
-module.exports = { parseResetTime, limitError };
+/** 一个能用的号都没有时，说清楚为什么停、几点能再用。list 里的号要带 invalid / cooldownUntil */
+function noAccountText(site, list, coolWord = '没额度') {
+  if (list.length === 0) return `还没有添加 ${site} 账号，先去账号池添加并登录`;
+  const now = Date.now();
+  const invalid = list.filter((a) => a.invalid).length;
+  const times = list.filter((a) => !a.invalid).map((a) => new Date(a.cooldownUntil || 0).getTime()).filter((t) => t > now);
+  const other = list.length - invalid - times.length;
+  let back = '';
+  if (times.length) {
+    const d = new Date(Math.min(...times));
+    const day = d.toDateString() === new Date(now).toDateString() ? '今天' : `${d.getMonth() + 1}月${d.getDate()}日`;
+    back = `最早 ${day} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} 恢复`;
+  }
+  if (times.length === list.length) return `${site} 账号全都${coolWord}了，已停止出图，${back}`;
+  const parts = [];
+  if (times.length) parts.push(`${times.length} 个${coolWord}（${back}）`);
+  if (invalid) parts.push(`${invalid} 个要重新登录`);
+  if (other) parts.push(`${other} 个网页打不开`);
+  return `没有能用的 ${site} 账号了，已停止出图：${parts.join('、')}`;
+}
+
+module.exports = { parseResetTime, limitError, noAccountText };

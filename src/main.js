@@ -8,6 +8,24 @@ const DATA_DIR = app.isPackaged
   ? path.join(app.getPath('userData'), 'data')
   : process.env.TOKI_DEV_DATA_DIR ? path.resolve(process.env.TOKI_DEV_DATA_DIR) : path.join(APP_ROOT, 'data'); // 开发测试可指定临时数据目录
 process.env.TOKI_DATA_DIR = DATA_DIR;
+// Windows 找程序时默认先看当前文件夹：里面要是有个假的 powershell.exe 就会被运行。关掉这个行为，只从系统路径找
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
+// 只允许开一个 Toki：重复打开时，把已有窗口调到前面，新开的这个直接退出
+// 用临时数据目录测试时不参与，免得被正在用的 Toki 挡住；要测这个功能就再加 --user-data-dir
+const isolatedTest = !app.isPackaged && !!process.env.TOKI_DEV_DATA_DIR && !app.commandLine.hasSwitch('user-data-dir');
+const isFirstInstance = isolatedTest || app.requestSingleInstanceLock();
+if (!isFirstInstance) app.exit(0);
+app.on('second-instance', () => {
+  if (!app.isReady()) return; // 还在启动，窗口马上就出来
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (process.platform === 'darwin') createWindow(); // Mac 关掉窗口后软件还在
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+});
 
 // 界面指令只认主窗口发来的：其他窗口（例如 AI 放大的隐藏窗口）就算被攻破，也调不到账号和文件接口
 let mainContentsId = 0;
@@ -31,12 +49,18 @@ const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const WALLPAPERS_DIR = path.join(DATA_DIR, 'wallpapers');
 const WALLPAPER_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
 
+let knownWallpaper = '';
 function resolveWallpaperUrl(fileName) {
   if (!fileName || typeof fileName !== 'string') return '';
   const safe = path.basename(fileName);
   if (!safe || safe === '.' || safe === '..') return '';
   const full = path.resolve(WALLPAPERS_DIR, safe);
-  if (!full.startsWith(WALLPAPERS_DIR + path.sep) || !fs.existsSync(full)) return '';
+  if (!full.startsWith(WALLPAPERS_DIR + path.sep)) return '';
+  // 每次存配置都会走到这里，确认过在的就不再去查硬盘
+  if (knownWallpaper !== full) {
+    if (!fs.existsSync(full)) return '';
+    knownWallpaper = full;
+  }
   return pathToFileURL(full).href;
 }
 
@@ -141,12 +165,33 @@ function decryptSecret(val) {
   return '';
 }
 
+// 同一份 Cookie 只加密一次：每次存配置都重新加密几十个号很慢
+const encCache = new Map();
+function encryptCached(plain) {
+  if (!encCache.has(plain)) {
+    if (encCache.size > 500) encCache.clear();
+    encCache.set(plain, encryptSecret(plain));
+  }
+  return encCache.get(plain);
+}
+
 function transformAccountCookies(list, fn) {
   if (!Array.isArray(list)) return [];
   return list.map((acc) => (acc && acc.cookiesJson ? { ...acc, cookiesJson: fn(acc.cookiesJson) } : acc));
 }
 
+// 配置只在启动时读一次硬盘，之后都用内存里这份；存的时候在后台写。
+// 数据可能放在移动硬盘上，硬盘休眠或忙的时候一次读写要好几秒，在这里直接等的话整个窗口会冻住
+let configCache = null;
+let configDirty = false;
+let configSaving = null;
+
 function loadConfig() {
+  if (!configCache) configCache = readConfigFile();
+  return structuredClone(configCache);
+}
+
+function readConfigFile() {
   ensureDataDirs();
   // 读不出来时用自动备份；备份也没有就直接报错，绝不能当成全新安装，否则下次保存会把账号清空
   const raw = configStore.read(CONFIG_PATH);
@@ -158,24 +203,49 @@ function loadConfig() {
   const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || []), ...(cfg.geminiAccounts || [])].some(
     (a) => a && a.cookiesJson && !String(a.cookiesJson).startsWith('enc:')
   );
-  cfg.accounts = transformAccountCookies(cfg.accounts, decryptSecret);
-  cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptSecret);
-  cfg.geminiAccounts = transformAccountCookies(cfg.geminiAccounts, decryptSecret);
+  // 解不开的（加密钥匙丢了、换了电脑）原样留着：当成空的话，下次存配置就把它永远抹掉了
+  const decryptCookie = (v) => decryptSecret(v) || v;
+  cfg.accounts = transformAccountCookies(cfg.accounts, decryptCookie);
+  cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptCookie);
+  cfg.geminiAccounts = transformAccountCookies(cfg.geminiAccounts, decryptCookie);
   if (hadPlaintext && safeStorage.isEncryptionAvailable()) {
-    saveConfig(cfg);
+    configStore.write(CONFIG_PATH, configForDisk(cfg));
   }
   return cfg;
 }
 
-function saveConfig(config) {
-  ensureDataDirs();
-  const toDisk = {
+function configForDisk(config) {
+  return {
     ...config,
-    accounts: transformAccountCookies(config.accounts, encryptSecret),
-    gptAccounts: transformAccountCookies(config.gptAccounts, encryptSecret),
-    geminiAccounts: transformAccountCookies(config.geminiAccounts, encryptSecret)
+    accounts: transformAccountCookies(config.accounts, encryptCached),
+    gptAccounts: transformAccountCookies(config.gptAccounts, encryptCached),
+    geminiAccounts: transformAccountCookies(config.geminiAccounts, encryptCached)
   };
-  configStore.write(CONFIG_PATH, toDisk);
+}
+
+// 马上生效，写硬盘在后台做，连着存几次会合并。要确认真的存进去了就 await 它，没存上会报错
+function saveConfig(config) {
+  configCache = structuredClone(config);
+  configDirty = true;
+  if (!configSaving) {
+    configSaving = writePendingConfig();
+    configSaving.catch((e) => sendToUI('flow:log', { time: new Date().toTimeString().slice(0, 8), level: 'error', message: `配置没存上：${e.message}` }));
+  }
+  return configSaving;
+}
+
+async function writePendingConfig() {
+  try {
+    while (configDirty) {
+      configDirty = false;
+      await configStore.writeAsync(CONFIG_PATH, configForDisk(configCache));
+    }
+  } catch (e) {
+    configDirty = true; // 下次存或退出时再试
+    throw e;
+  } finally {
+    configSaving = null;
+  }
 }
 
 function scanRefImages(dirPath) {
@@ -195,15 +265,17 @@ let flowManager = null;
 let gptManager = null;
 let geminiManager = null;
 
+let profileDirsReady = '';
 function getActiveProfileDirs(cfgOverride) {
   const cfg = cfgOverride || loadConfig();
   const base = (cfg.cacheDir && cfg.cacheDir.trim()) || DATA_DIR;
   const flowDir = path.join(base, 'profiles');
   const gptDir = path.join(base, 'gpt_profiles');
-  fs.mkdirSync(flowDir, { recursive: true });
   const geminiDir = path.join(base, 'gemini_profiles');
-  fs.mkdirSync(gptDir, { recursive: true });
-  fs.mkdirSync(geminiDir, { recursive: true });
+  if (profileDirsReady !== base) {
+    for (const d of [flowDir, gptDir, geminiDir]) fs.mkdirSync(d, { recursive: true });
+    profileDirsReady = base;
+  }
   return { base, flowDir, gptDir, geminiDir };
 }
 
@@ -384,6 +456,7 @@ ipcMain.handle('mcp:reply', (_, { reqId, ok, result, error }) => {
 
 ipcMain.handle('mcp:info', () => ({
   enabled: Boolean(controlServer),
+  psExe: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
   psScript: path.join(MCP_DIR, 'toki-mcp.ps1'),
   nodeScript: path.join(MCP_DIR, 'toki-mcp.js'),
   platform: process.platform,
@@ -554,10 +627,92 @@ function getGeminiManager() {
   return geminiManager;
 }
 
-function sendToUI(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, channel.endsWith(':accounts-updated') ? publicAccounts(payload) : payload);
+// 界面崩溃或重新加载时，靠这里把任务接回来：界面定时交一份快照，之后的进度主进程自己记着
+const session = { snapshot: null, seq: 0, updates: new Map(), images: new Map(), logs: [] };
+
+function rememberForUI(channel, payload) {
+  if (channel === 'flow:log') {
+    session.logs.push(payload);
+    if (session.logs.length > 300) session.logs.shift();
+    return payload;
   }
+  const store = channel === 'flow:task-update' ? session.updates : channel === 'gpt:image-ready' ? session.images : null;
+  if (!store) return payload;
+  const stamped = { ...payload, _n: ++session.seq };
+  store.set(payload.taskId, stamped);
+  return stamped;
+}
+
+function sendToUI(channel, payload) {
+  const data = rememberForUI(channel, channel.endsWith(':accounts-updated') ? publicAccounts(payload) : payload);
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isCrashed()) return;
+  mainWindow.webContents.send(channel, data);
+}
+
+ipcMain.on('session:save', (_, { seq, data } = {}) => {
+  if (typeof data !== 'string') return;
+  session.snapshot = data;
+  for (const store of [session.updates, session.images]) {
+    for (const [id, ev] of store) if (ev._n <= seq) store.delete(id);
+  }
+});
+
+ipcMain.handle('session:restore', () => ({
+  snapshot: session.snapshot,
+  seq: session.seq,
+  updates: [...session.updates.values()],
+  images: [...session.images.values()],
+  logs: session.snapshot ? session.logs : [],
+  running: { flow: Boolean(flowManager && flowManager.isRunning), gpt: Boolean(gptManager && gptManager.isRunning), gemini: Boolean(geminiManager && geminiManager.isRunning) }
+}));
+
+// 崩溃记录只写时间、原因和内存，不写任务内容
+function logCrash(text) {
+  fs.promises.appendFile(path.join(DATA_DIR, '崩溃记录.txt'), `${new Date().toLocaleString('zh-CN', { hour12: false })}  ${text}\r\n`).catch(() => {});
+}
+
+// 每 5 秒问一次界面还在不在，连续 6 次（30 秒）没回话就重新加载。弹着确认框时界面本来就会停住，不算
+const HANG_MAX_MISSED = 6;
+let missedPings = 0;
+let dialogOpen = false;
+ipcMain.on('session:pong', () => { missedPings = 0; });
+ipcMain.on('session:dialog', (_, open) => { dialogOpen = Boolean(open); missedPings = 0; });
+
+const recentCrashes = [];
+function watchRenderer(win) {
+  const wc = win.webContents;
+  const pinger = setInterval(() => {
+    if (win.isDestroyed()) return;
+    if (!rendererReady || dialogOpen || wc.isDevToolsOpened()) { missedPings = 0; return; }
+    if (missedPings >= HANG_MAX_MISSED) {
+      missedPings = 0;
+      logCrash('界面卡死超过 30 秒，重新加载');
+      wc.forcefullyCrashRenderer(); // 接着会走下面的崩溃恢复
+      return;
+    }
+    missedPings += 1;
+    wc.send('session:ping');
+  }, 5000);
+  win.on('closed', () => clearInterval(pinger));
+  wc.on('render-process-gone', async (_, details) => {
+    dialogOpen = false;
+    if (details.reason === 'clean-exit' || win.isDestroyed()) return;
+    rendererReady = false;
+    for (const p of mcpPending.values()) p.reject(new Error('Toki 界面刚才崩了，正在恢复。请先用 toki_status 看任务有没有加进去，再决定要不要重发'));
+    mcpPending.clear();
+    logCrash(`界面崩溃（${details.reason}，代码 ${details.exitCode}），电脑剩余内存 ${Math.round(require('os').freemem() / 1048576)} MB`);
+    const now = Date.now();
+    while (recentCrashes.length && now - recentCrashes[0] > 5 * 60 * 1000) recentCrashes.shift();
+    recentCrashes.push(now);
+    if (recentCrashes.length > 3) {
+      // 一直崩就不再自动重来，免得没完没了
+      const { response } = await dialog.showMessageBox(win, { type: 'error', title: 'Toki', message: 'Toki 界面 5 分钟内崩了好几次', detail: '出图没有停，还在后台跑。可以再试一次，或者关掉 Toki 重新打开。', buttons: ['再试一次', '关闭 Toki'], defaultId: 0, cancelId: 0, noLink: true });
+      if (win.isDestroyed()) return;
+      if (response === 1) return win.close();
+      recentCrashes.length = 0;
+    }
+    setTimeout(() => { if (!win.isDestroyed()) wc.reload(); }, 500);
+  });
 }
 
 const ASSETS_DIR = path.join(APP_ROOT, 'assets');
@@ -597,9 +752,13 @@ function createWindow() {
 
   mainContentsId = mainWindow.webContents.id;
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // Electron 默认什么权限都给（定位、通知、摄像头……），界面只用到「复制」
+  const allowed = (permission) => permission === 'clipboard-sanitized-write';
+  mainWindow.webContents.session.setPermissionRequestHandler((_, permission, cb) => cb(allowed(permission)));
+  mainWindow.webContents.session.setPermissionCheckHandler((_, permission) => allowed(permission));
   mainWindow.webContents.on('did-start-loading', () => { rendererReady = false; });
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    const allowedPrefix = decodeURI(require('url').pathToFileURL(path.join(__dirname, 'renderer')).href).toLowerCase();
+    const allowedPrefix = decodeURI(require('url').pathToFileURL(path.join(__dirname, 'renderer')).href).toLowerCase() + '/';
     let decoded = '';
     try {
       decoded = decodeURI(targetUrl).toLowerCase();
@@ -611,6 +770,8 @@ function createWindow() {
     }
   });
 
+  watchRenderer(mainWindow);
+
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
   });
@@ -620,6 +781,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  if (!isFirstInstance) return;
   ensureDataDirs();
   try {
     loadConfig();
@@ -636,7 +798,19 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', async () => {
+let quitReady = false;
+let waitingToQuit = false;
+app.on('before-quit', async (e) => {
+  // 配置还没写完就先等它写完再退，最多等 15 秒
+  if (!quitReady && (configDirty || configSaving)) {
+    e.preventDefault();
+    if (waitingToQuit) return;
+    waitingToQuit = true;
+    await Promise.race([(configSaving || writePendingConfig()).catch(() => writePendingConfig()).catch(() => {}), new Promise((r) => setTimeout(r, 15000))]);
+    quitReady = true;
+    app.quit();
+    return;
+  }
   stopControlServer();
   cloudBridge.stop();
   if (upscaler) upscaler.stop();
@@ -701,7 +875,7 @@ ipcMain.handle('config:get', () => {
   };
 });
 
-ipcMain.handle('config:save', (_, partial) => {
+ipcMain.handle('config:save', async (_, partial) => {
   const current = loadConfig();
   const cleanPartial = { ...partial };
   // 缓存目录只能走 cache:change-dir，保证登录状态一起搬；账号只能走账号自己的接口，免得名单被整个盖掉
@@ -712,7 +886,7 @@ ipcMain.handle('config:save', (_, partial) => {
     cleanPartial.theme = cleanTheme;
   }
   const next = { ...current, ...cleanPartial };
-  saveConfig(next);
+  const saved = saveConfig(next);
   if (cleanPartial.theme && typeof cleanPartial.theme === 'object') {
     pruneWallpapers(cleanPartial.theme.wallpaperFile || '');
   }
@@ -724,6 +898,7 @@ ipcMain.handle('config:save', (_, partial) => {
     const iconPath = resolveAssetIcon(partial.theme.iconFile);
     mainWindow.setIcon(nativeImage.createFromPath(iconPath));
   }
+  await saved;
   return {
     config: publicConfig(next),
     refImages: []
@@ -775,33 +950,37 @@ ipcMain.handle('dialog:select-rename', async (_, kind) => {
   return res.canceled ? [] : res.filePaths;
 });
 
-function calcDirBytes(dirPath) {
+// 账号缓存有上万个小文件，要在后台数，不然窗口会冻住几十秒
+async function calcDirBytes(dirPath) {
   let total = 0;
-  if (!dirPath || !fs.existsSync(dirPath)) return 0;
-  try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    for (const e of entries) {
-      const full = path.join(dirPath, e.name);
-      if (e.isDirectory()) total += calcDirBytes(full);
-      else if (e.isFile()) {
-        try { total += fs.statSync(full).size; } catch {}
-      }
-    }
-  } catch {}
+  const entries = await fs.promises.readdir(dirPath, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    const full = path.join(dirPath, e.name);
+    if (e.isDirectory()) total += await calcDirBytes(full);
+    else if (e.isFile()) total += await fs.promises.stat(full).then((st) => st.size, () => 0);
+  }
   return total;
 }
 
-ipcMain.handle('cache:get-stats', () => {
+async function calcAll(dirs) {
+  let total = 0;
+  for (const d of dirs) total += await calcDirBytes(d);
+  return total;
+}
+
+ipcMain.handle('cache:get-stats', async () => {
   const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
-  const bytes = calcDirBytes(flowDir) + calcDirBytes(gptDir) + calcDirBytes(geminiDir) + calcDirBytes(COLOR_UNDO_DIR);
+  const bytes = await calcAll([flowDir, gptDir, geminiDir, COLOR_UNDO_DIR]);
   return { bytes, flowDir, gptDir, geminiDir };
 });
 
 let cacheMoving = false;
+let cacheCleaning = false;
 let poolChecking = 0;
 let exporting = false;
 function assertCacheNotMoving() {
   if (cacheMoving) throw new Error('正在搬移账号缓存，请等搬完再操作');
+  if (cacheCleaning) throw new Error('正在清理缓存，请等清完再操作');
   if (exporting) throw new Error('正在导出账号，请等导完再操作');
 }
 
@@ -866,7 +1045,7 @@ function sameLogin(engine, list, cookies) {
   });
 }
 
-function importCookies(engine, texts) {
+async function importCookies(engine, texts) {
   const { parseCookieText } = require('./services/accountImport');
   const pool = POOLS[engine];
   const cfg = loadConfig();
@@ -891,11 +1070,11 @@ function importCookies(engine, texts) {
       out.imported += 1;
     });
   }
-  if (out.imported) saveConfig(cfg);
+  if (out.imported) await saveConfig(cfg);
   return { ...out, accounts: publicAccounts(cfg[pool.key]) };
 }
 
-function importLogins(engine, texts) {
+async function importLogins(engine, texts) {
   const { parseAccountText } = require('./services/accountImport');
   const pool = POOLS[engine];
   const cfg = loadConfig();
@@ -922,7 +1101,7 @@ function importLogins(engine, texts) {
       out.imported += 1;
     });
   }
-  if (out.imported) saveConfig(cfg);
+  if (out.imported) await saveConfig(cfg);
   return { ...out, accounts: publicAccounts(cfg[pool.key]) };
 }
 
@@ -983,30 +1162,28 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
   }
 });
 
-ipcMain.handle('cache:clean', () => {
+ipcMain.handle('cache:clean', async () => {
   assertCacheNotMoving();
-  const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
-  let freedBytes = 0;
-  for (const root of [flowDir, gptDir, geminiDir]) {
-    if (!fs.existsSync(root)) continue;
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const profPath = path.join(root, entry.name);
-      for (const sub of cacheMove.JUNK_SUBDIRS) {
-        const target = path.join(profPath, sub);
-        if (fs.existsSync(target)) {
-          freedBytes += calcDirBytes(target);
-          try { fs.rmSync(target, { recursive: true, force: true }); } catch {}
-        }
+  cacheCleaning = true;
+  try {
+    const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
+    const remove = async (target) => {
+      const bytes = await calcDirBytes(target);
+      await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
+      return bytes;
+    };
+    let freedBytes = 0;
+    for (const root of [flowDir, gptDir, geminiDir]) {
+      for (const entry of await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [])) {
+        if (!entry.isDirectory()) continue;
+        for (const sub of cacheMove.JUNK_SUBDIRS) freedBytes += await remove(path.join(root, entry.name, sub));
       }
     }
+    freedBytes += await remove(COLOR_UNDO_DIR);
+    return { freedBytes, remainBytes: await calcAll([flowDir, gptDir, geminiDir]) };
+  } finally {
+    cacheCleaning = false;
   }
-  if (fs.existsSync(COLOR_UNDO_DIR)) {
-    freedBytes += calcDirBytes(COLOR_UNDO_DIR);
-    try { fs.rmSync(COLOR_UNDO_DIR, { recursive: true, force: true }); } catch {}
-  }
-  const remainBytes = calcDirBytes(flowDir) + calcDirBytes(gptDir) + calcDirBytes(geminiDir);
-  return { freedBytes, remainBytes };
 });
 
 ipcMain.handle('files:import-spreadsheet', async (_, filePath) => {
@@ -1098,7 +1275,7 @@ ipcMain.handle('files:rename-undo-count', () => renameUndo.count());
 const colorUndoStack = [];
 const COLOR_UNDO_DIR = path.join(DATA_DIR, 'color_undo_cache');
 
-ipcMain.handle('files:save-image', (_, { filePath, base64Data, undoBatchId: rawBatchId, isCopy }) => {
+ipcMain.handle('files:save-image', async (_, { filePath, base64Data, undoBatchId: rawBatchId, isCopy }) => {
   const undoBatchId = String(rawBatchId || '').replace(/[^a-zA-Z0-9_-]/g, '_'); // 会当成文件夹名用，删的时候也用它
   if (!filePath || !base64Data) throw new Error('参数不完整');
   if (String(filePath).includes('\0') || !IMAGE_EXT_RE.test(filePath)) {
@@ -1115,21 +1292,21 @@ ipcMain.handle('files:save-image', (_, { filePath, base64Data, undoBatchId: rawB
       // 最多保留最近 5 次调色撤销记录，防止占满磁盘
       while (colorUndoStack.length > 5) {
         const old = colorUndoStack.shift();
-        fs.rmSync(path.join(COLOR_UNDO_DIR, old.id), { recursive: true, force: true });
+        await fs.promises.rm(path.join(COLOR_UNDO_DIR, old.id), { recursive: true, force: true });
       }
     }
     if (isCopy) {
       batch.entries.push({ type: 'copy', targetPath: safeTargetPath });
     } else if (fs.existsSync(safeTargetPath)) {
       const batchDir = path.join(COLOR_UNDO_DIR, undoBatchId);
-      fs.mkdirSync(batchDir, { recursive: true });
+      await fs.promises.mkdir(batchDir, { recursive: true });
       const backupPath = path.join(batchDir, `${batch.entries.length}_${path.basename(safeTargetPath)}`);
-      fs.copyFileSync(safeTargetPath, backupPath);
+      await fs.promises.copyFile(safeTargetPath, backupPath);
       batch.entries.push({ type: 'overwrite', targetPath: safeTargetPath, backupPath });
     }
   }
-  fs.mkdirSync(path.dirname(safeTargetPath), { recursive: true });
-  fs.writeFileSync(safeTargetPath, Buffer.from(base64Data, 'base64'));
+  await fs.promises.mkdir(path.dirname(safeTargetPath), { recursive: true });
+  await fs.promises.writeFile(safeTargetPath, Buffer.from(base64Data, 'base64'));
   return { ok: true, filePath: safeTargetPath };
 });
 
@@ -1161,6 +1338,19 @@ ipcMain.handle('shell:open-path', (_, targetPath) => {
   const stat = fs.statSync(resolved);
   if (stat.isDirectory() || IMAGE_EXT_RE.test(resolved)) {
     shell.openPath(resolved);
+  }
+});
+
+// 列表里的小图：交给系统在后台缩小，不让界面为了一个小格子去解码整张原图。做不出来就返回空，界面会改用原图
+ipcMain.handle('image:thumb', async (_, filePath, size) => {
+  const full = path.resolve(String(filePath || ''));
+  if (!filePath || full.includes('\0') || !IMAGE_EXT_RE.test(full)) return '';
+  const px = Math.min(480, Math.max(32, Number(size) || 96));
+  try {
+    const img = await nativeImage.createThumbnailFromPath(full, { width: px, height: px });
+    return img.isEmpty() ? '' : `data:image/jpeg;base64,${img.toJPEG(82).toString('base64')}`;
+  } catch {
+    return '';
   }
 });
 
@@ -1254,7 +1444,7 @@ ipcMain.handle('sheets:fetch', async (_, params) => {
   return await fetchSheetTasks(params);
 });
 
-ipcMain.handle('flow:add-account', (_, { name, proxy, cooldownHours, cookiesJson }) => {
+ipcMain.handle('flow:add-account', async (_, { name, proxy, cooldownHours, cookiesJson }) => {
   const cfg = loadConfig();
   const id = `acc_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
   const acc = {
@@ -1267,26 +1457,33 @@ ipcMain.handle('flow:add-account', (_, { name, proxy, cooldownHours, cookiesJson
     cookiesJson: cookiesJson || ''
   };
   cfg.accounts.push(acc);
-  saveConfig(cfg);
+  await saveConfig(cfg);
   return publicAccounts(cfg.accounts);
 });
 
-ipcMain.handle('flow:delete-account', (_, accountId) => {
+ipcMain.handle('flow:delete-account', async (_, accountId) => {
   const cfg = loadConfig();
   cfg.accounts = cfg.accounts.filter((a) => a.id !== accountId);
-  saveConfig(cfg);
+  await saveConfig(cfg);
   return publicAccounts(cfg.accounts);
 });
 
-ipcMain.handle('flow:clear-cooldown', (_, accountId) => {
+ipcMain.handle('flow:clear-cooldown', async (_, accountId) => {
   const cfg = loadConfig();
   cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
-  saveConfig(cfg);
+  await saveConfig(cfg);
   return publicAccounts(cfg.accounts);
 });
 
-ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours }) => {
+// 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
+async function clearOldLogin(key, dirKey, id) {
+  if (!loadConfig()[key].some((a) => a.id === id)) return;
+  await fs.promises.rm(path.join(getActiveProfileDirs()[dirKey], id), { recursive: true, force: true });
+}
+
+ipcMain.handle('flow:update-account', async (_, { id, name, cookiesJson, cooldownHours }) => {
   assertCacheNotMoving();
+  if (cookiesJson !== undefined) await clearOldLogin('accounts', 'flowDir', id);
   const cfg = loadConfig();
   cfg.accounts = cfg.accounts.map((a) => {
     if (a.id !== id) return a;
@@ -1296,14 +1493,11 @@ ipcMain.handle('flow:update-account', (_, { id, name, cookiesJson, cooldownHours
       next.cookiesJson = cookiesJson;
       next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
       next.invalid = false;
-      // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
-      const profileDir = path.join(getActiveProfileDirs(cfg).flowDir, id);
-      fs.rmSync(profileDir, { recursive: true, force: true });
     }
     if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
     return next;
   });
-  saveConfig(cfg);
+  await saveConfig(cfg);
   return publicAccounts(cfg.accounts);
 });
 
@@ -1335,7 +1529,7 @@ ipcMain.handle('flow:open-login', async (_, accountId) => {
   const res = await getFlowManager().openLoginWindow(acc, cfg.flowUrl);
   helpLogin('flow', getFlowManager(), acc);
   // 标记为已打开过登录窗口
-  cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
+  cfg.accounts = cfg.accounts.map((a) => (a.id === accountId ? { ...a, loggedIn: true, invalid: false } : a));
   saveConfig(cfg);
   return { ...res, accounts: publicAccounts(cfg.accounts) };
 });
@@ -1367,6 +1561,12 @@ ipcMain.handle('flow:start-batch', async (_, { tasks, flowOutputCount }) => {
         latest.accounts = latest.accounts.map((a) =>
           a.id === accountId ? { ...a, generatedCount: (a.generatedCount || 0) + 1, invalid: false, unusualStrikes: 0 } : a
         );
+        saveConfig(latest);
+        sendToUI('flow:accounts-updated', latest.accounts);
+      },
+      onAccountInvalid: (accountId) => {
+        const latest = loadConfig();
+        latest.accounts = latest.accounts.map((a) => (a.id === accountId ? { ...a, invalid: true, loggedIn: false } : a));
         saveConfig(latest);
         sendToUI('flow:accounts-updated', latest.accounts);
       },
@@ -1402,7 +1602,7 @@ ipcMain.handle('flow:start-batch', async (_, { tasks, flowOutputCount }) => {
         level: 'error',
         message: `任务异常中止: ${err.message}`
       });
-      sendToUI('flow:state', { type: 'batch-finished' });
+      sendToUI('flow:state', { type: 'batch-finished', stopReason: err.noAccounts ? err.message : '' });
     });
   return { started: true };
 });
@@ -1419,7 +1619,7 @@ ipcMain.handle('flow:append-batch', async (_, { tasks }) => {
 // ---------------- 网页出图号池（ChatGPT / Gemini 共用）IPC ----------------
 
 function registerImagePool({ engine, label, key, dirKey, concurrencyKey, defaultConcurrency, getManager, onImage }) {
-  ipcMain.handle(`${engine}:add-account`, (_, { name, proxy, cooldownHours, cookiesJson }) => {
+  ipcMain.handle(`${engine}:add-account`, async (_, { name, proxy, cooldownHours, cookiesJson }) => {
     const cfg = loadConfig();
     const id = `${engine}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const acc = {
@@ -1432,26 +1632,27 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
       cookiesJson: cookiesJson || ''
     };
     cfg[key].push(acc);
-    saveConfig(cfg);
+    await saveConfig(cfg);
     return publicAccounts(cfg[key]);
   });
 
-  ipcMain.handle(`${engine}:delete-account`, (_, accountId) => {
+  ipcMain.handle(`${engine}:delete-account`, async (_, accountId) => {
     const cfg = loadConfig();
     cfg[key] = cfg[key].filter((a) => a.id !== accountId);
-    saveConfig(cfg);
+    await saveConfig(cfg);
     return publicAccounts(cfg[key]);
   });
 
-  ipcMain.handle(`${engine}:clear-cooldown`, (_, accountId) => {
+  ipcMain.handle(`${engine}:clear-cooldown`, async (_, accountId) => {
     const cfg = loadConfig();
     cfg[key] = cfg[key].map((a) => (a.id === accountId ? { ...a, cooldownUntil: null, invalid: false } : a));
-    saveConfig(cfg);
+    await saveConfig(cfg);
     return publicAccounts(cfg[key]);
   });
 
-  ipcMain.handle(`${engine}:update-account`, (_, { id, name, cookiesJson, cooldownHours }) => {
+  ipcMain.handle(`${engine}:update-account`, async (_, { id, name, cookiesJson, cooldownHours }) => {
     assertCacheNotMoving();
+    if (cookiesJson !== undefined) await clearOldLogin(key, dirKey, id);
     const cfg = loadConfig();
     cfg[key] = cfg[key].map((a) => {
       if (a.id !== id) return a;
@@ -1461,14 +1662,11 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
         next.cookiesJson = cookiesJson;
         next.loggedIn = Boolean(cookiesJson) || next.loggedIn;
         next.invalid = false;
-        // 更新 Cookie 时清理旧缓存目录，防止旧失效 Cookie 干扰新 Cookie 生效
-        const profileDir = path.join(getActiveProfileDirs(cfg)[dirKey], id);
-        fs.rmSync(profileDir, { recursive: true, force: true });
       }
       if (cooldownHours !== undefined) next.cooldownHours = Number(cooldownHours) || 24;
       return next;
     });
-    saveConfig(cfg);
+    await saveConfig(cfg);
     return publicAccounts(cfg[key]);
   });
 
@@ -1504,7 +1702,7 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     helpLogin(engine, getManager(), acc);
     const latest = loadConfig(); // 开窗口要好几秒，期间设置可能变了
     // Gemini 会自己检查有没有登录上，不能一开窗口就算已登录
-    if (engine !== 'gemini') latest[key] = latest[key].map((a) => (a.id === accountId ? { ...a, loggedIn: true } : a));
+    if (engine !== 'gemini') latest[key] = latest[key].map((a) => (a.id === accountId ? { ...a, loggedIn: true, invalid: false } : a));
     saveConfig(latest);
     return { ...res, [key]: publicAccounts(latest[key]) };
   });
@@ -1562,7 +1760,7 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
           level: 'error',
           message: `${label} 生图异常中止: ${err.message}`
         });
-        sendToUI('flow:state', { type: `${engine}-batch-finished` });
+        sendToUI('flow:state', { type: `${engine}-batch-finished`, stopReason: err.noAccounts ? err.message : '' });
       });
     return { started: true };
   });

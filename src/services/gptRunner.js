@@ -1,11 +1,29 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
-const { limitError } = require('./limitText');
+const { limitError, noAccountText } = require('./limitText');
 
 const GPT_URL = 'https://chatgpt.com/';
 const LIMIT_RE = /You've reached|limit for image generation|图片生成.*上限|明天再试|额度不足|会有更多额度可用/i;
 const REFUSE_RE = /暂时无法创建图像/; // 没提额度，只是这条没画成
+// ChatGPT 明说不画这条词（违反规定之类）
+const WORD_REFUSED_RE = /(无法|不能|没法|没办法|不可以)[^。\n]{0,30}(生成|创建|制作|绘制|画|提供|满足|协助|处理|帮)|违反|不符合[^。\n]{0,20}(政策|准则|规定|规范)|内容(政策|准则)|(can(?:'|’)?t|cannot|can not|unable to|not able to) (create|generate|make|draw|help|fulfill|assist|produce)|violat|content polic|guidelines/i;
+// 这几种是「词发出去了但没画出图」，三次都这样多半是词的问题
+const NO_IMAGE_RE = /没有出图|出图超时|还没开始出图/;
+
+// 这些是这个号的网页打不开（代理不通、浏览器被关、页面崩了），换个号就好；断网不算，换号也没用
+const ACCOUNT_STUCK_RE = /net::ERR_(PROXY|TUNNEL|SOCKS|CONNECTION|TIMED_OUT|EMPTY)|has been closed|page crashed|page\.goto: Timeout/i;
+
+/** 把网页操作的英文报错换成看得懂的话 */
+function plainError(err) {
+  // eslint-disable-next-line no-control-regex
+  const text = String((err && err.message) || err).replace(/\x1b\[\d*m/g, '').split('Call log:')[0].replace(/\s+/g, ' ').trim();
+  if (/has been closed|page crashed/i.test(text)) return '出图窗口被关掉或崩溃了';
+  if (/page\.goto|net::ERR_/i.test(text)) return `网页打不开（${(text.match(/net::ERR_\w+/) || ['加载超时'])[0]}）`;
+  const t = text.match(/Timeout (\d+)ms/);
+  if (/waitForFunction/.test(text) && t) return `词发出去 ${t[1] / 1000} 秒还没开始出图，超时`;
+  return t ? `网页 ${t[1] / 1000} 秒没反应，超时` : text.slice(0, 160);
+}
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -59,6 +77,7 @@ class GptAutomationManager {
     this.shouldStop = false;
     this.activeContexts = new Set();
     this.loginContexts = new Map();
+    this.stuckAt = new Map(); // 哪个号什么时候网页打不开过
     this.pendingTasks = [];
     this.taskIndex = 0;
     this.currentOutputDir = '';
@@ -267,7 +286,9 @@ class GptAutomationManager {
 
   /** 这条任务存到哪 */
   pickTargetFile(task) {
-    return reserveUniqueFile(buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate), this.reservedFiles);
+    // 词交给别的窗口重出时沿用原来的文件名，免得平白多个 _2
+    if (!task.pickedFile) task.pickedFile = reserveUniqueFile(buildTargetFile(this.currentOutputDir, task, this.currentGroupByDate), this.reservedFiles);
+    return task.pickedFile;
   }
 
   /** 找网页上「额度不足」之类的提示，返回那句话；侧栏标题、输入框和自己发的提示词不算 */
@@ -317,7 +338,7 @@ class GptAutomationManager {
       throw new Error('GPT_NOT_LOGGED_IN');
     }
 
-    await editor.waitFor({ state: 'visible', timeout: 25000 });
+    await this.waitEditor(page, editor);
     await sleep(1500);
 
     const limitHit = await this.readNotice(page, LIMIT_RE);
@@ -358,6 +379,8 @@ class GptAutomationManager {
 
     const waitStart = Date.now();
     let saved = false;
+    let lastReply = '';
+    let sameReply = 0;
     const getReadyImgs = () => page.evaluate(() => {
       return Array.from(document.querySelectorAll('img')).map((im, idx) => {
         const rect = im.getBoundingClientRect();
@@ -383,11 +406,18 @@ class GptAutomationManager {
       const stopGeneratingVisible = await page.locator('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]').isVisible().catch(() => false);
       if (stopGeneratingVisible) continue;
       const refused = await this.readNotice(page, REFUSE_RE, finalPrompt);
-      if (refused) throw Object.assign(new Error(`ChatGPT 没有出图，它回复：${refused.replace(/\s+/g, ' ').slice(0, 80)}`), { noRetry: true });
+      if (refused) throw new Error(`ChatGPT 没有出图，它回复：${refused.replace(/\s+/g, ' ').slice(0, 80)}`);
 
       const nowImgs = await getReadyImgs();
       const newImg = nowImgs.find((x) => !initialSrcSet.has(x.src)) || (nowImgs.length > initialImgs.length ? nowImgs[nowImgs.length - 1] : null);
-      if (!newImg) continue;
+      if (!newImg) {
+        // 只回了文字：连着几次都是同一句「画不了」，就是拒画，不用干等
+        const reply = await this.readReply(page);
+        sameReply = reply && reply === lastReply ? sameReply + 1 : 0;
+        lastReply = reply;
+        if (sameReply >= 3 && WORD_REFUSED_RE.test(reply)) throw this.wordRefused(reply);
+        continue;
+      }
 
       this.log('info', `[${account.name}] 检测到高清生成图 (${newImg.nw}x${newImg.nh})，正在保存...`);
 
@@ -409,7 +439,7 @@ class GptAutomationManager {
         }, newImg.src).catch(() => null);
 
         if (b64) {
-          fs.writeFileSync(targetFile, Buffer.from(b64, 'base64'));
+          await fs.promises.writeFile(targetFile, Buffer.from(b64, 'base64'));
           saved = true;
           break;
         }
@@ -443,7 +473,29 @@ class GptAutomationManager {
       }
     }
 
-    if (!saved) throw new Error('等待 ChatGPT 出图超时');
+    if (!saved) throw new Error(`等待 ChatGPT 出图超时${lastReply ? `，它只回复：${lastReply.slice(0, 80)}` : ''}`);
+  }
+
+  /** ChatGPT 最后一条回复的文字 */
+  async readReply(page) {
+    return page.evaluate(() => {
+      const all = document.querySelectorAll('[data-message-author-role="assistant"]');
+      return all.length ? all[all.length - 1].innerText.replace(/\s+/g, ' ').trim() : '';
+    }).catch(() => '');
+  }
+
+  /** 网站明说不画这条词：再试也一样，直接跳过并把它的原话带回去 */
+  wordRefused(reply) {
+    return Object.assign(new Error(`词的问题：${this.siteName} 不肯画，它回复：${reply.replace(/\s+/g, ' ').slice(0, 100)}`), { noRetry: true });
+  }
+
+  /** 等输入框出来；一直不出来就是这个号有问题，抛错让外面换号 */
+  async waitEditor(page, editor) {
+    const shown = await editor.waitFor({ state: 'visible', timeout: 25000 }).then(() => true, () => false);
+    if (shown) return;
+    if ((await this.readLoginState(page)) === 'invalid') throw new Error('GPT_NOT_LOGGED_IN');
+    const title = await page.title().catch(() => '');
+    throw Object.assign(new Error(`${this.siteName} 网页 25 秒没出现输入框，超时（页面标题：${title.slice(0, 40) || '空白'}），可能要重新登录或过验证`), { accountStuck: true });
   }
 
   /** 出图窗口一律最小化（静默模式和弹出窗口模式都一样），不挡着干活 */
@@ -521,13 +573,19 @@ class GptAutomationManager {
     fs.mkdirSync(outputDir, { recursive: true });
 
     const now = Date.now();
+    const recentlyStuck = (a) => (now - (this.stuckAt.get(a.id) || 0) < 3600 * 1000 ? 1 : 0);
     const accountPool = accounts
-      .filter((a) => !a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now)
-      .map((a) => ({ ...a, busy: false, cooled: false }));
+      .filter((a) => !a.invalid && (!a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now))
+      .map((a) => ({ ...a, busy: false, cooled: false, strikes: 0 }))
+      .sort((a, b) => recentlyStuck(a) - recentlyStuck(b)); // 一小时内打不开过的号排到最后
 
+    const invalid = accounts.filter((a) => a.invalid);
+    if (invalid.length > 0) this.log('warn', `跳过 ${invalid.length} 个失效的 ${this.siteName} 账号：${invalid.map((a) => a.name).join('、')}（重新登录后会自动用回来）`);
     if (accountPool.length === 0) {
       this.isRunning = false;
-      throw new Error(`没有可用的 ${this.siteName} 账号（请先在账号池里添加并登录）`);
+      const reason = noAccountText(this.siteName, accounts);
+      tasks.forEach((t) => onTaskUpdate(t.id, 'failed', reason));
+      throw Object.assign(new Error(reason), { noAccounts: true });
     }
 
     this.pendingTasks = [...tasks];
@@ -541,6 +599,9 @@ class GptAutomationManager {
       return found || null;
     };
     let aliveWorkers = workerCount;
+    // 算上这一批里刚用完额度、刚掉登录的号
+    const whyNoAccount = () => noAccountText(this.siteName, accounts.map((a) => accountPool.find((x) => x.id === a.id) || a));
+    let stopReason = '';
 
     const runWorker = async (workerIdx) => {
       if (workerIdx > 0) await sleep(workerIdx * 1500);
@@ -555,6 +616,7 @@ class GptAutomationManager {
           this.activeContexts.delete(context);
           await context.close().catch(() => {});
         }
+        await acc.closing; // 这个号刚在别的窗口用完、还没关好，等它关好再开
         this.log('info', `[${this.siteTag}通道${workerIdx + 1}] 启动账号 [${acc.name}]（${headless ? '后台静默' : '弹出窗口'}）...`);
         context = await this.launchPersistent(acc, headless);
         this.activeContexts.add(context);
@@ -594,6 +656,15 @@ class GptAutomationManager {
           }
         }
         return false;
+      };
+
+      // 没号可换时：还有别的窗口在跑就把词交给它们，返回 true
+      const handOver = (task) => {
+        if (aliveWorkers <= 1) return false;
+        this.pendingTasks.push(task);
+        onTaskUpdate(task.id, 'pending');
+        this.log('warn', `[${this.siteTag}通道${workerIdx + 1}] 无更多可用账号，任务 ${task.seq} 交给其他窗口，本窗口退出。`);
+        return true;
       };
 
       try {
@@ -637,6 +708,8 @@ class GptAutomationManager {
               if (onAccountSuccess) onAccountSuccess(currentAccount.id);
               if (onImageReady) onImageReady({ taskId: task.id, seq: task.seq, filePath: savedFile });
               done = true;
+              currentAccount.strikes = 0;
+              this.stuckAt.delete(currentAccount.id);
               await sleep(1500);
             } catch (err) {
               if (stopped()) break;
@@ -652,28 +725,70 @@ class GptAutomationManager {
                 currentAccount.cooled = true;
                 currentAccount.busy = false;
                 if (isNotLogged) {
+                  currentAccount.invalid = true;
                   if (onAccountInvalid) onAccountInvalid(currentAccount.id);
                 } else {
+                  currentAccount.cooldownUntil = err.resetAt || new Date(Date.now() + (currentAccount.cooldownHours || 24) * 3600 * 1000);
                   onAccountCooldown(currentAccount.id, currentAccount.cooldownHours || 24, { resetAt: err.resetAt, reason: err.limitText });
                 }
                 if (!(await switchAccount(currentAccount.id))) {
                   noMoreAccounts = true;
-                  if (aliveWorkers > 1) {
-                    // 还有其他窗口在跑：把这条词放回队列交给它们，本窗口退出
-                    this.pendingTasks.push(task);
-                    requeued = true;
-                    this.log('warn', `[${this.siteTag}通道${workerIdx + 1}] 无更多可用账号，任务 ${task.seq} 交给其他窗口，本窗口退出。`);
-                  } else {
-                    this.log('error', `无更多可用 ${this.siteName} 账号，任务 ${task.seq} 转入失败任务区。`);
-                  }
+                  requeued = handOver(task);
+                  if (!requeued) lastFailText = whyNoAccount();
                   break;
                 }
                 continue;
               }
+              const stuck = Boolean(err.accountStuck) || ACCOUNT_STUCK_RE.test(err.message);
+              lastFailText = plainError(err);
+              lastFailCode = lastFailText.includes('超时') ? 'TIMEOUT' : 'EXEC_ERROR';
+              if (!err.noRetry) currentAccount.strikes += 1;
+              // 号打不开就马上换；别的毛病同一个号连着两次也换，不在一个号上耗着
+              const hasSpare = accountPool.some((a) => !a.busy && !a.cooled);
+              if (!stuck && !err.noRetry && hasSpare && currentAccount.strikes >= 2 && retries < 2) {
+                // 可能是词的问题，也可能是号的问题：最后一次换个号试，但这个号不停用，免得坏词把好号都耗掉
+                retries += 1;
+                this.log('warn', `[${currentAccount.name}] ${task.seq} 又没成功（${retries}/3）：${lastFailText}。最后一次换个号试`);
+                const old = currentAccount;
+                old.strikes = 0;
+                accountPool.push(...accountPool.splice(accountPool.indexOf(old), 1)); // 排到最后
+                let moved = await switchAccount(old.id);
+                if (!moved && !stopped()) {
+                  currentAccount = old;
+                  moved = await openGptPage(old).then(() => true, () => false);
+                }
+                if (currentAccount !== old) old.busy = false;
+                if (moved) continue;
+                old.cooled = true;
+                noMoreAccounts = true;
+                requeued = !stopped() && handOver(task);
+                if (!requeued) lastFailText = whyNoAccount();
+                break;
+              }
+              if (stuck && !err.noRetry && (hasSpare || aliveWorkers > 1)) {
+                this.log('warn', `[${currentAccount.name}] ${lastFailText}。这一批先跳过这个号，${task.seq} 换下一个号出`);
+                this.stuckAt.set(currentAccount.id, Date.now());
+                currentAccount.cooled = true;
+                currentAccount.busy = false;
+                if (await switchAccount(currentAccount.id)) continue;
+                noMoreAccounts = true;
+                requeued = !stopped() && handOver(task);
+                if (!requeued) lastFailText = whyNoAccount();
+                break;
+              }
               retries = err.noRetry ? 3 : retries + 1; // 已经用掉额度又没必要重来的，不再重试
-              lastFailCode = err.message.includes('超时') ? 'TIMEOUT' : 'EXEC_ERROR';
-              lastFailText = err.message;
-              this.log('warn', `[${currentAccount.name}] ${this.siteTag} 任务 ${task.seq} 异常 (${retries}/3): ${err.message}`);
+              this.log('warn', `[${currentAccount.name}] ${this.siteTag} 任务 ${task.seq} 异常 (${retries}/3): ${lastFailText}`);
+              if (stuck && retries >= 3) { // 最后一个号也打不开，后面的词不用再一条条试了
+                currentAccount.cooled = true;
+                noMoreAccounts = true;
+                lastFailText = `${whyNoAccount()}（${lastFailText}）`;
+                break;
+              }
+              if (!err.noRetry && retries >= 3) {
+                lastFailText = NO_IMAGE_RE.test(lastFailText) ? `词的问题：试了 3 次都没画出来。最后一次：${lastFailText}` : `试了 3 次都失败：${lastFailText}`;
+                this.log('warn', `${task.seq} 试了 3 次都没成功，跳过这条，继续下一条`);
+              }
+              if (page.isClosed()) await openGptPage(currentAccount).catch(() => {}); // 只剩这个号了，窗口没了就重开
               await sleep(2000);
             }
           }
@@ -694,7 +809,9 @@ class GptAutomationManager {
         if (currentAccount) currentAccount.busy = false;
         if (context) {
           this.activeContexts.delete(context);
-          await context.close().catch(() => {});
+          const closing = context.close().catch(() => {});
+          if (currentAccount) currentAccount.closing = closing;
+          await closing;
         }
       }
     };
@@ -706,14 +823,15 @@ class GptAutomationManager {
       if (!stopped() && this.taskIndex < this.pendingTasks.length) {
         const left = this.pendingTasks.slice(this.taskIndex);
         this.taskIndex = this.pendingTasks.length;
-        this.log('error', `没有可用的 ${this.siteName} 账号了，剩余 ${left.length} 条未生成，已标为失败。`);
-        left.forEach((t) => onTaskUpdate(t.id, 'failed', `没有可用的 ${this.siteName} 账号`));
+        this.log('error', `${whyNoAccount()}。剩下 ${left.length} 条没出，已标为失败，等有号了点重跑就行。`);
+        left.forEach((t) => onTaskUpdate(t.id, 'failed', whyNoAccount()));
       }
+      if (!stopped() && accountPool.every((a) => a.cooled)) stopReason = whyNoAccount();
     } finally {
       if (this.runId === runId) {
         this.activeContexts.clear();
         this.isRunning = false;
-        this.onStateChange({ type: `${this.engine}-batch-finished` });
+        this.onStateChange({ type: `${this.engine}-batch-finished`, stopReason });
       }
     }
   }
@@ -750,7 +868,12 @@ class GptAutomationManager {
         await page.goto(this.siteUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
         await sleep(3500);
 
-        const login = await this.readLoginState(page);
+        let login = await this.readLoginState(page);
+        // 网页开得慢时多等一会，免得好号被当成失效（失效的号出图时会跳过）
+        for (const end = Date.now() + 15000; login === 'unknown' && Date.now() < end;) {
+          await sleep(1500);
+          login = await this.readLoginState(page);
+        }
 
         if (login === 'invalid') {
           this.log('warn', `[检测] ${acc.name} -> ❌ Cookie失效 / 未登录`);

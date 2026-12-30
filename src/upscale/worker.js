@@ -11,11 +11,11 @@ const ready = async (mode, model) => {
 bridge.onJob(async ({ id, mode, model, image, type }) => {
   try {
     const up = await ready(mode, model);
-    if (!image) return bridge.reply({ id, ok: true, check: up.check, half: up.half });
+    if (!image) return bridge.reply({ id, ok: true, check: up.check, half: up.half, vendor: up.vendor });
     const bmp = await createImageBitmap(new Blob([image]));
     const { canvas, diff } = await upscale(up, bmp, (p) => bridge.reply({ id, progress: p }));
     const blob = await canvas.convertToBlob({ type, quality: 0.95 });
-    bridge.reply({ id, ok: true, width: canvas.width, height: canvas.height, diff, data: new Uint8Array(await blob.arrayBuffer()) });
+    bridge.reply({ id, ok: true, width: canvas.width, height: canvas.height, diff, vendor: up.vendor, data: new Uint8Array(await blob.arrayBuffer()) });
   } catch (e) {
     bridge.reply({ id, ok: false, error: String((e && e.message) || e).slice(0, 300) });
   }

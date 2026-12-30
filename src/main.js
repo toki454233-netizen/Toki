@@ -10,6 +10,8 @@ const DATA_DIR = app.isPackaged
 process.env.TOKI_DATA_DIR = DATA_DIR;
 // Windows 找程序时默认先看当前文件夹：里面要是有个假的 powershell.exe 就会被运行。关掉这个行为，只从系统路径找
 process.env.NoDefaultCurrentDirectoryInExePath = '1';
+// 双显卡的 Windows 电脑：浏览器内核默认用弱的集成显卡，网页里要求「高性能」会被忽略，AI 放大会慢很多倍。启动时强制用独立显卡
+if (process.platform === 'win32') app.commandLine.appendSwitch('force_high_performance_gpu');
 
 // 只允许开一个 Toki：重复打开时，把已有窗口调到前面，新开的这个直接退出
 // 用临时数据目录测试时不参与，免得被正在用的 Toki 挡住；要测这个功能就再加 --user-data-dir

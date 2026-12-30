@@ -43,7 +43,7 @@ async function openGpu() {
     requiredFeatures: half ? ['shader-f16', 'subgroups'] : ['subgroups'],
     requiredLimits: { maxStorageBufferBindingSize: ad.limits.maxStorageBufferBindingSize, maxBufferSize: ad.limits.maxBufferSize }
   });
-  return { dev, half, width: Math.max(16, ad.info.subgroupMaxSize || 0) };
+  return { dev, half, vendor: String((ad.info && ad.info.vendor) || ''), width: Math.max(16, ad.info.subgroupMaxSize || 0) };
 }
 
 async function create(name, L, forceFull = false) {
@@ -126,29 +126,42 @@ async function create(name, L, forceFull = false) {
 @compute @workgroup_size(8,8,1) fn main${HEAD}{ if(g.x>=${E}u||g.y>=${E}u){return;} let x=g.x*2u; let y=g.y*2u; D[g.y*${E}u+g.x]=pack4x8unorm(vec4f((a(y,x)+a(y,x+1u)+a(y+1u,x)+a(y+1u,x+1u))*0.25,1)); }`, [['A', X], ['D', end, 'u32', 1]], Math.ceil(E / 8), Math.ceil(E / 8), 1);
   }
 
-  const read = mk(E * E * 4, S.MAP_READ | S.COPY_DST);
   if (await dev.popErrorScope()) { dev.destroy(); throw new Error('显存不够，用不了这个模式'); }
-  async function tile(arr) {
+  // 计算分批交给显卡。强显卡：每批多装点、连着交，因为每交一次、每停下来等一次都要花时间，零碎了大半时间是空等；
+  // 弱显卡：每批少装点、手上最多留约半秒的活，电脑才不会卡。快慢按这台电脑实际算一块要多久来定
+  const marks = [], reads = [];
+  let batch = 15, ahead = 8, lastDone = 0;
+  // 把一块交给显卡；交完就返回，结果在 result 里等
+  async function start(arr) {
+    const t0 = performance.now(), read = reads.pop() || mk(E * E * 4, S.MAP_READ | S.COPY_DST);
     dev.queue.writeBuffer(input, 0, new FA(arr));
-    // 分批交给显卡，中间留空隙，电脑不会卡住
-    for (let z = 0, i = 0; z < passes.length; z += 15) {
+    for (let z = 0; z < passes.length;) {
       const e = dev.createCommandEncoder(), p = e.beginComputePass();
-      for (const l of passes.slice(z, z + 15)) { p.setPipeline(l.pipe); p.setBindGroup(0, l.bind); p.dispatchWorkgroups(l.x, l.y, l.z); }
+      for (const stop = Math.min(z + batch, passes.length); z < stop; z++) { const l = passes[z]; p.setPipeline(l.pipe); p.setBindGroup(0, l.bind); p.dispatchWorkgroups(l.x, l.y, l.z); }
       p.end();
       dev.queue.submit([e.finish()]);
-      if (++i % 4 === 0) await dev.queue.onSubmittedWorkDone();
+      marks.push(dev.queue.onSubmittedWorkDone());
+      while (marks.length > ahead) await marks.shift();
       if (broken) throw new Error(broken);
     }
     const e = dev.createCommandEncoder();
     e.copyBufferToBuffer(end, 0, read, 0, E * E * 4);
     dev.queue.submit([e.finish()]);
-    await read.mapAsync(GPUMapMode.READ);
-    const r = new Uint8ClampedArray(read.getMappedRange()).slice();
-    read.unmap();
-    if (broken) throw new Error(broken);
-    return r;
+    const result = read.mapAsync(GPUMapMode.READ).then(() => {
+      const r = new Uint8ClampedArray(read.getMappedRange()).slice(), now = performance.now(), each = (now - Math.max(t0, lastDone)) / passes.length;
+      read.unmap();
+      reads.push(read);
+      lastDone = now;
+      if (broken) throw new Error(broken);
+      batch = Math.min(240, Math.max(15, Math.round(40 / each))); // 每批约 40 毫秒
+      ahead = Math.max(2, Math.ceil(500 / (each * batch)));
+      return r;
+    });
+    result.catch(() => {}); // 前一块先出错时，这一块的错误不用再报
+    return { result };
   }
-  return { name, tile, N, T, PAD, half, destroy: () => dev.destroy() };
+  const tile = async (arr) => (await start(arr)).result;
+  return { name, start, tile, N, T, PAD, half, vendor: gpu.vendor, destroy: () => dev.destroy() };
 }
 
 const clampTo = (v, m) => v < 0 ? 0 : v > m ? m : v;
@@ -200,8 +213,7 @@ async function upscale(up, bmp, onProgress) {
   // 相邻两块重叠的地方渐变过渡，免得看出接缝
   const ramp = (i, first, last) => Math.min(first ? 1 : (i + 0.5) / (2 * OV), last ? 1 : (2 * T - i - 0.5) / (2 * OV), 1);
   let done = 0;
-  for (const ty of ys) for (const tx of xs) {
-    const r = await up.tile(cut(src, W, H, tx, ty, up));
+  const paste = (r, tx, ty) => {
     for (let y = 0; y < 2 * T && 2 * ty + y < 2 * H; y++) {
       const wy = ramp(y, ty === 0, ty + T >= H);
       for (let x = 0; x < 2 * T && 2 * tx + x < 2 * W; x++) {
@@ -211,7 +223,15 @@ async function upscale(up, bmp, onProgress) {
       }
     }
     onProgress(++done / total);
+  };
+  // 前一块还在算就把下一块排上，最多同时排 3 块，显卡不用等
+  const jobs = [];
+  const finish = async () => { const j = jobs.shift(); paste(await j.result, j.tx, j.ty); };
+  for (const ty of ys) for (const tx of xs) {
+    jobs.push({ tx, ty, ...await up.start(cut(src, W, H, tx, ty, up)) });
+    if (jobs.length >= 3) await finish();
   }
+  while (jobs.length) await finish();
   const canvas = new OffscreenCanvas(2 * W, 2 * H), ctx = canvas.getContext('2d');
   // 透明底的图：透明部分按普通方法放大
   let alpha = null;

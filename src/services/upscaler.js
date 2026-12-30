@@ -14,6 +14,8 @@ const LABEL = { fast: '快速', fine: '精细' };
 const STUCK_MS = 5 * 60 * 1000; // 这么久没有任何进展就算卡死
 const IDLE_MS = 60 * 1000; // 没活干就关掉隐藏窗口，把内存和显存还回去
 
+const GPU_NAME = { __proto__: null, nvidia: 'NVIDIA 显卡', amd: 'AMD 显卡', intel: 'Intel 显卡', apple: '苹果显卡' };
+
 const plain = (url) => { try { return decodeURIComponent(url).toLowerCase(); } catch { return ''; } };
 
 function freeName(file) {
@@ -131,6 +133,18 @@ class Upscaler {
     return res;
   }
 
+  /** 电脑里有 NVIDIA 独立显卡却没用上：提醒一次，并告诉用户去哪里改 */
+  async checkGpu(vendor) {
+    if (this.gpuChecked || !vendor) return;
+    this.gpuChecked = true;
+    if (vendor === 'nvidia' || process.platform !== 'win32') return;
+    try {
+      const info = await require('electron').app.getGPUInfo('basic');
+      if (!(info.gpuDevice || []).some((g) => g.vendorId === 0x10de)) return;
+      this.log('warn', '[AI 放大] 这台电脑有 NVIDIA 独立显卡，但现在用的是另一个较弱的显卡，会很慢。请到 Windows 设置 → 系统 → 屏幕 → 显示卡，添加 Toki，选「高性能」，再重开 Toki');
+    } catch {}
+  }
+
   /** 打开开关时先试算一小块，显卡用不了就当场告诉用户 */
   async prepare(mode) {
     if (!MODELS[mode]) throw new Error('不认识的放大模式');
@@ -140,7 +154,8 @@ class Upscaler {
     this.preparing = true;
     this.onChange(this.status());
     try {
-      await this.ask({ mode });
+      const res = await this.ask({ mode });
+      this.checkGpu(res.vendor);
     } catch (e) {
       this.close();
       throw e;
@@ -175,7 +190,8 @@ class Upscaler {
       const res = await this.work(job, run);
       if (run === this.run) {
         this.fails = 0;
-        this.log('success', `[AI 放大·${LABEL[job.mode]}] ${job.seq} 已放大到 ${res.width}×${res.height}，用时 ${Math.round((Date.now() - t0) / 1000)} 秒`);
+        this.log('success', `[AI 放大·${LABEL[job.mode]}] ${job.seq} 已放大到 ${res.width}×${res.height}，用时 ${Math.round((Date.now() - t0) / 1000)} 秒${GPU_NAME[res.vendor] ? `（${GPU_NAME[res.vendor]}）` : ''}`);
+        this.checkGpu(res.vendor);
         this.onDone({ taskId: job.taskId, filePath: job.filePath });
       }
     } catch (e) {

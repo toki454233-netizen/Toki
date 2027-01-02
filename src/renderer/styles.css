@@ -2120,7 +2120,7 @@ input[type="checkbox"]#cfg-group-by-date:checked::after {
 }
 
 /* ================= HubFlow 风格柔和层（2026-12-21）：整页渐变 · 半透明卡片 · 大圆角 · 柔和阴影 ================= */
-:root { --bg-2: var(--bg); --flow-c: #3b82f6; --gpt-c: #10a37f; --gemini-c: #8b5cf6; --r-card: 18px; --r-ctl: 12px; }
+:root { --bg-2: var(--bg); --flow-c: #3b82f6; --gpt-c: #10a37f; --gemini-c: #8b5cf6; --arena-c: #e07a1f; --r-card: 18px; --r-ctl: 12px; }
 body, .app-shell { background: linear-gradient(160deg, var(--bg) 0%, var(--bg-2) 100%) fixed; }
 .custom-titlebar, .sidebar { background: transparent; }
 .sidebar { border-right: 1px solid color-mix(in srgb, var(--text) 8%, transparent); }
@@ -2167,12 +2167,16 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 .pool-tab[data-pool="flow"] .pool-dot { background: var(--flow-c); }
 .pool-tab[data-pool="gpt"] .pool-dot { background: var(--gpt-c); }
 .pool-tab[data-pool="gemini"] .pool-dot { background: var(--gemini-c); }
+.pool-tab[data-pool="arena"] .pool-dot { background: var(--arena-c); }
 .pool-tab[data-pool="flow"].active { background: color-mix(in srgb, var(--flow-c) 20%, transparent); color: var(--flow-c); border-color: var(--flow-c); }
 .pool-tab[data-pool="gpt"].active { background: color-mix(in srgb, var(--gpt-c) 20%, transparent); color: var(--gpt-c); border-color: var(--gpt-c); }
 .pool-tab[data-pool="gemini"].active { background: color-mix(in srgb, var(--gemini-c) 20%, transparent); color: var(--gemini-c); border-color: var(--gemini-c); }
+.pool-tab[data-pool="arena"].active { background: color-mix(in srgb, var(--arena-c) 20%, transparent); color: var(--arena-c); border-color: var(--arena-c); }
 .pool-panel { --pool-c: var(--flow-c); }
 .pool-panel.pool-gpt { --pool-c: var(--gpt-c); }
 .pool-panel.pool-gemini { --pool-c: var(--gemini-c); }
+.pool-panel.pool-arena { --pool-c: var(--arena-c); }
+.pool-note { margin: 4px 2px 12px; font-size: 12.5px; }
 .pool-panel .add-account-form { border-left: 4px solid var(--pool-c); background: color-mix(in srgb, var(--pool-c) 8%, color-mix(in srgb, var(--panel) 72%, transparent)); }
 .pool-panel .accounts-list-box { border-left: 4px solid var(--pool-c); border-radius: var(--r-card); }
 .pool-panel .btn.primary, .pool-panel .btn.pool-import {
@@ -2185,6 +2189,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:foc
 }
 .pool-panel.pool-gpt .acc-row-name::before { content: 'GPT'; }
 .pool-panel.pool-gemini .acc-row-name::before { content: 'GEMINI'; }
+.pool-panel.pool-arena .acc-row-name::before { content: 'ARENA'; }
 #bulk-import-modal .modal-card { border-top: 4px solid var(--flow-c); }
 /* 深色版简约猫爪：在选择器里垫浅色底，方便看清 */
 .icon-picker-row img[data-icon="cat-paw-minimal-dark.png"] { background: #eef1f6; }
@@ -2392,6 +2397,12 @@ select option:is(:hover, :focus-visible):is(option) { background: color-mix(in s
 select option:checked { font-weight: 700; background: color-mix(in srgb, var(--primary) 20%, transparent); box-shadow: inset 3px 0 0 var(--primary); }
 
 /* 批量重命名 */
+#rename-date-other {
+  width: 140px; padding: 8px 10px; font: inherit; font-size: 13px; color: var(--text); color-scheme: dark; outline: none;
+  border: 1px solid color-mix(in srgb, var(--text) 12%, transparent); border-radius: var(--r-ctl);
+  background: color-mix(in srgb, var(--input-bg) calc(var(--card-op-pct) * 0.85), transparent);
+}
+:root[data-mode="light"] #rename-date-other { color-scheme: light; }
 .rename-label { width: 72px; flex-shrink: 0; }
 .rename-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .rename-chip {

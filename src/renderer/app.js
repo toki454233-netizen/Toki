@@ -227,6 +227,11 @@ function updateSidebarStats() {
   const geminiAccounts = state.config?.geminiAccounts || [];
   const geminiAvail = geminiAccounts.filter((a) => !a.invalid && (!a.cooldownUntil || new Date(a.cooldownUntil).getTime() <= now)).length;
   document.getElementById('sidebar-gemini-count').textContent = `${geminiAvail} / ${geminiAccounts.length}`;
+
+  // Arena 还不能出图，有账号时才显示
+  const arenaAccounts = state.config?.arenaAccounts || [];
+  document.getElementById('sidebar-arena').classList.toggle('hidden', !arenaAccounts.length);
+  document.getElementById('sidebar-arena-count').textContent = `${arenaAccounts.filter((a) => a.loggedIn && !a.invalid).length} / ${arenaAccounts.length}`;
 }
 
 function renderSettings() {
@@ -835,6 +840,7 @@ async function init() {
   renderAccounts();
   renderWebPool('gpt');
   renderWebPool('gemini');
+  renderWebPool('arena');
   const saved = Array.isArray(state.config.savedGptTasks) ? state.config.savedGptTasks : [];
   state.gptTasks = saved
     .filter((t) => t && t.status !== 'done')
@@ -1566,6 +1572,7 @@ window.flowAPI.onStateChange((ev) => {
   }
   if (ev.type === 'gemini-batch-finished') finishFlowEngine('gemini');
   if (ev.type === 'gemini-login-state') showToast(ev.ok ? 'Gemini 登录成功，可以关掉登录窗口了' : '还没登录上，请在打开的窗口里用谷歌账号登录一次', !ev.ok);
+  if (ev.type === 'arena-login-state') showToast(ev.ok ? 'Arena 登录成功，已保存' : 'Arena 还没登录上，请再点一次「登录」', !ev.ok);
   if (ev.type === 'gpt-batch-finished') {
     state.gptRunning = false;
     resetStuckRunning('gpt');
@@ -1584,6 +1591,10 @@ window.flowAPI.onGptAccountsUpdated((list) => {
 window.flowAPI.onGeminiAccountsUpdated((list) => {
   state.config.geminiAccounts = list;
   renderWebPool('gemini');
+});
+window.flowAPI.onArenaAccountsUpdated((list) => {
+  state.config.arenaAccounts = list;
+  renderWebPool('arena');
 });
 
 window.flowAPI.onGptImageReady((ev) => { noteEvent(ev); applyGptImage(ev); });
@@ -1731,10 +1742,11 @@ function parsePastedPrompts(rawText) {
   return results;
 }
 
-// ---------------- ChatGPT / Gemini 账号池渲染与操作 ----------------
+// ---------------- ChatGPT / Gemini / Arena 账号池渲染与操作 ----------------
 const WEB_POOLS = {
   gpt: { key: 'gptAccounts', label: 'ChatGPT', short: 'GPT', prefix: '免费', concurrencyKey: 'gptConcurrency', defaultConcurrency: 4, empty: '暂无 ChatGPT 账号，可在上方手动添加，或点右上角「批量导入」。' },
-  gemini: { key: 'geminiAccounts', label: 'Gemini', short: 'Gemini', prefix: 'Gemini', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, empty: '暂无 Gemini 账号。点上方「+ 添加」，再点账号右边的「登录」，用谷歌账号登录一次就会记住。' }
+  gemini: { key: 'geminiAccounts', label: 'Gemini', short: 'Gemini', prefix: 'Gemini', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, empty: '暂无 Gemini 账号。点上方「+ 添加」，再点账号右边的「登录」，用谷歌账号登录一次就会记住。' },
+  arena: { key: 'arenaAccounts', label: 'Arena', short: 'Arena', prefix: 'Arena', empty: '暂无 Arena 账号。点上方「+ 添加」，再点账号右边的「登录」，在打开的窗口里自己登录，登录好关掉窗口就会记住。' }
 };
 
 document.querySelectorAll('.pool-tab[data-pool]').forEach((btn) => {
@@ -1742,9 +1754,7 @@ document.querySelectorAll('.pool-tab[data-pool]').forEach((btn) => {
     document.querySelectorAll('.pool-tab[data-pool]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     const target = btn.dataset.pool;
-    document.getElementById('pool-panel-flow').classList.toggle('hidden', target !== 'flow');
-    document.getElementById('pool-panel-gpt').classList.toggle('hidden', target !== 'gpt');
-    document.getElementById('pool-panel-gemini').classList.toggle('hidden', target !== 'gemini');
+    for (const pool of ['flow', 'gpt', 'gemini', 'arena']) document.getElementById(`pool-panel-${pool}`).classList.toggle('hidden', target !== pool);
   });
 });
 
@@ -1884,7 +1894,8 @@ async function exportPool(engine, label, run) {
   }
 }
 window.flowAPI.onExportProgress(({ engine, done, total }) => {
-  document.getElementById(`btn-export-${engine}-pool`).textContent = `导出中 ${done}/${total}`;
+  const btn = document.getElementById(`btn-export-${engine}-pool`);
+  if (btn.disabled) btn.textContent = `导出中 ${done}/${total}`; // 进度偶尔比结果晚到，导出完了就不再改字
 });
 document.getElementById('btn-export-flow-pool').addEventListener('click', () => exportPool('flow', 'Flow', () => window.flowAPI.exportFlowAccounts()));
 
@@ -1933,7 +1944,7 @@ for (const [engine, pool] of Object.entries(WEB_POOLS)) {
     showToast(`已添加 ${pool.short} 账号：${name}`);
   });
 
-  $(`${engine}-concurrency`).addEventListener('change', async (e) => {
+  if (pool.concurrencyKey) $(`${engine}-concurrency`).addEventListener('change', async (e) => {
     const val = Math.max(1, Math.min(12, Number(e.target.value) || pool.defaultConcurrency));
     e.target.value = val;
     const res = await window.flowAPI.saveConfig({ [pool.concurrencyKey]: val });
@@ -3738,6 +3749,39 @@ let renameSaveTimer = null;
 let renameBusy = false;
 let renameScanId = 0;
 
+// 文件名里的日期：每次打开都是今天，也能选以前的。选的日期不存进设置，免得第二天还用着旧的
+const RENAME_DAY_NAMES = ['今天', '昨天', '前天'];
+const renameDayKey = (d) => RenameRules.formatDate('YYYY-MM-DD', d);
+let renameToday = '';
+
+function renamePickedDay() {
+  const day = renameEl('date').value;
+  if (day !== 'other') return day;
+  const other = renameEl('date-other');
+  return other.checkValidity() ? other.value : '';
+}
+
+/** 列出最近 7 天；过了零点要重列，选着「今天」的跟着换成新的今天 */
+function refreshRenameDays() {
+  const now = new Date();
+  const today = renameDayKey(now);
+  if (today === renameToday) return false;
+  const sel = renameEl('date');
+  const was = sel.value;
+  const days = Array.from({ length: 7 }, (_, i) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - i));
+  sel.innerHTML = '';
+  days.forEach((d, i) => sel.add(new Option(`${RENAME_DAY_NAMES[i] || `周${'日一二三四五六'[d.getDay()]}`}  ${renameDayKey(d)}`, renameDayKey(d))));
+  sel.add(new Option('选别的日期…', 'other'));
+  sel.value = was && was !== renameToday ? was : today;
+  if (!sel.value) { // 选的那天已经不在最近 7 天里了
+    sel.value = 'other';
+    renameEl('date-other').value = was;
+  }
+  renameEl('date-other').classList.toggle('hidden', sel.value !== 'other');
+  renameToday = today;
+  return true;
+}
+
 function readRenameOpts() {
   return {
     template: renameEl('template').value,
@@ -3762,7 +3806,6 @@ function loadRenameSettings(c) {
   if (renameLoaded) return; // 设置会被反复载入，别把正在填的内容冲掉
   renameLoaded = true;
   const saved = RenameRules.upgradeSettings(c.renameSettings);
-  [...renameEl('date-fmt').options].forEach((o) => { o.textContent = RenameRules.formatDate(o.value); });
   renameEl('date-fmt').value = 'YYYYMMDD';
   writeRenameOpts({ template: RenameRules.DEFAULT_TEMPLATE, author: c.assignee || '', ...saved });
   const defaults = RENAME_DEFAULT_PRESETS.map((p) => ({ ...p }));
@@ -3812,7 +3855,16 @@ function renderRenamePresets(opts) {
   });
 }
 
-const buildRenamePlan = () => RenameRules.buildPlan(renameFound, readRenameOpts());
+function renameDate() {
+  const [y, m, d] = (renamePickedDay() || renameToday).split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+function buildRenamePlan() {
+  const opts = readRenameOpts();
+  if (!renamePickedDay() && opts.template.includes('{日期}')) return { error: '日期还没选好', folders: [], files: [], problems: 0, changed: 0 };
+  return RenameRules.buildPlan(renameFound, opts, renameDate());
+}
 
 const renameNorm = (p) => `${String(p || '').replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()}/`;
 
@@ -3839,6 +3891,8 @@ function renameNewHtml(item) {
 }
 
 function renderRenamePreview() {
+  refreshRenameDays();
+  [...renameEl('date-fmt').options].forEach((o) => { o.textContent = RenameRules.formatDate(o.value, renameDate()); });
   const list = renameEl('preview-list');
   const summary = renameEl('summary');
   const opts = readRenameOpts();
@@ -3981,6 +4035,19 @@ RenameRules.TOKENS.forEach((name) => {
 ['template', 'date-fmt', 'type', 'author', 'start-num', 'pad'].forEach((id) => {
   renameEl(id).addEventListener('input', onRenameOptsChanged);
 });
+renameEl('date').addEventListener('input', () => {
+  const other = renameEl('date-other');
+  const show = renameEl('date').value === 'other';
+  other.classList.toggle('hidden', !show);
+  if (show) {
+    if (!other.value) other.value = renameToday;
+    other.focus();
+    try { other.showPicker(); } catch {} // 日历没自动弹出来时，点一下输入框也能选
+  }
+  renderRenamePreview();
+});
+renameEl('date-other').addEventListener('input', renderRenamePreview);
+window.addEventListener('focus', () => { if (renameLoaded && refreshRenameDays()) renderRenamePreview(); });
 document.getElementById('btn-rename-save-preset').addEventListener('click', () => {
   const { error } = buildRenamePlan();
   if (error) return showToast(error, true);
@@ -4410,14 +4477,20 @@ document.getElementById('btn-color-apply-inline').addEventListener('click', appl
 const BULK_POOLS = {
   flow: { key: 'accounts', label: 'Flow', render: () => renderAccounts(), site: '谷歌', openLogin: (id) => window.flowAPI.openLoginWindow(id) },
   gemini: { key: 'geminiAccounts', label: 'Gemini', render: () => renderWebPool('gemini'), site: '谷歌', openLogin: (id) => window.flowAPI.imagePool('gemini', 'open-login', id) },
-  gpt: { key: 'gptAccounts', label: 'ChatGPT', render: () => renderWebPool('gpt'), site: 'ChatGPT', openLogin: (id) => window.flowAPI.imagePool('gpt', 'open-login', id) }
+  gpt: { key: 'gptAccounts', label: 'ChatGPT', render: () => renderWebPool('gpt'), site: 'ChatGPT', openLogin: (id) => window.flowAPI.imagePool('gpt', 'open-login', id) },
+  arena: { key: 'arenaAccounts', label: 'Arena', render: () => renderWebPool('arena'), site: 'Arena', openLogin: (id) => window.flowAPI.imagePool('arena', 'open-login', id) }
 };
 const bulkImport = { engine: 'flow', mode: 'login' };
 let bulkLogin = null; // 正在逐个登录：{ engine, ids, at }
 const cleanError = (e) => String(e.message || e).replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
 
+// Arena 要自己在窗口里登录，只能导入 Cookie
+const bulkMode = () => (bulkImport.engine === 'arena' ? 'cookie' : bulkImport.mode);
+
 function renderBulkImport() {
-  const { engine, mode } = bulkImport;
+  const { engine } = bulkImport;
+  const mode = bulkMode();
+  document.querySelector('[data-bulk-mode="login"]').classList.toggle('hidden', engine === 'arena');
   document.getElementById('bulk-title').textContent = `批量导入 ${BULK_POOLS[engine].label} 账号`;
   document.querySelectorAll('[data-bulk-mode]').forEach((b) => b.classList.toggle('active', b.dataset.bulkMode === mode));
   document.getElementById('bulk-tip').textContent = mode === 'login'
@@ -4446,7 +4519,8 @@ document.querySelectorAll('[data-bulk-mode]').forEach((btn) => btn.addEventListe
 document.getElementById('btn-bulk-close').addEventListener('click', closeBulkImport);
 
 async function runBulkImport(fromFile) {
-  const { engine, mode } = bulkImport;
+  const { engine } = bulkImport;
+  const mode = bulkMode();
   const pool = BULK_POOLS[engine];
   const text = document.getElementById('bulk-text').value;
   if (!fromFile && !text.trim()) return showToast('请先把账号粘贴进来', true);

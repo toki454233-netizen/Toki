@@ -53,7 +53,7 @@ function parseCookieText(text) {
     if (!m) {
       // Toki 导出的表格里，没登录的账号 Cookie 是空的，但有账号编号
       row.tail = line.split('\t').map(unquote);
-      if (/^(acc|gpt|gemini)_[\d_]+$/.test(row.tail[4] || '')) rows.push(row);
+      if (/^(acc|gpt|gemini|arena)_[\d_]+$/.test(row.tail[4] || '')) rows.push(row);
       else bad.push(i + 1);
       continue;
     }

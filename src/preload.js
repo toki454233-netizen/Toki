@@ -60,12 +60,13 @@ contextBridge.exposeInMainWorld('flowAPI', {
   mcpCancelTasks: (payload) => ipcRenderer.invoke('mcp:cancel-tasks', payload),
   stopGptBatch: () => ipcRenderer.invoke('gpt:stop-batch'),
 
-  // 网页出图账号池（engine：gpt / gemini）
+  // 网页账号池（engine：gpt / gemini / arena）
   imagePool: (engine, action, arg) => {
-    if (!['gpt', 'gemini'].includes(engine)) return Promise.reject(new Error('不认识的账号类型'));
+    if (!['gpt', 'gemini', 'arena'].includes(engine)) return Promise.reject(new Error('不认识的账号类型'));
     return ipcRenderer.invoke(`${engine}:${action}`, arg);
   },
   onGeminiAccountsUpdated: (cb) => ipcRenderer.on('gemini:accounts-updated', (_, data) => cb(data)),
+  onArenaAccountsUpdated: (cb) => ipcRenderer.on('arena:accounts-updated', (_, data) => cb(data)),
 
   onLog: (cb) => ipcRenderer.on('flow:log', (_, data) => cb(data)),
   onStateChange: (cb) => ipcRenderer.on('flow:state', (_, data) => cb(data)),

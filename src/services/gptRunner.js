@@ -542,6 +542,7 @@ class GptAutomationManager {
       added += 1;
     }
     this.log('success', `➕ 已动态追加 ${added} 条新词到 ${this.siteTag} 队列（队列总计 ${this.pendingTasks.length} 条）`);
+    if (!this.shouldStop && this.openWorkers) this.openWorkers(); // 窗口不够就补开
     return { appended: added, total: this.pendingTasks.length };
   }
 
@@ -590,23 +591,27 @@ class GptAutomationManager {
 
     this.pendingTasks = [...tasks];
     this.taskIndex = 0;
-    const workerCount = Math.min(Math.max(1, Number(maxConcurrency) || 1), accountPool.length);
-    this.log('info', `启动 ${workerCount} 个并发 ${this.siteName} 窗口协同出图（按日期建文件夹：${groupByDate ? '开启' : '关闭'}）`);
+    const maxWorkers = Math.max(1, Number(maxConcurrency) || 1);
 
     const pickFreeAccount = (excludeIds = []) => {
       const found = accountPool.find((a) => !a.busy && !a.cooled && !excludeIds.includes(a.id));
       if (found) found.busy = true;
       return found || null;
     };
-    let aliveWorkers = workerCount;
+    let aliveWorkers = 0;
+    let drawing = 0; // 正在出的词
     // 算上这一批里刚用完额度、刚掉登录的号
     const whyNoAccount = () => noAccountText(this.siteName, accounts.map((a) => accountPool.find((x) => x.id === a.id) || a));
     let stopReason = '';
 
-    const runWorker = async (workerIdx) => {
-      if (workerIdx > 0) await sleep(workerIdx * 1500);
-      let currentAccount = pickFreeAccount();
-      if (!currentAccount) { aliveWorkers -= 1; return; }
+    const runWorker = async (workerIdx, firstAccount, delayMs) => {
+      if (delayMs > 0) await sleep(delayMs);
+      let currentAccount = firstAccount;
+      if (stopped() || this.taskIndex >= this.pendingTasks.length) { // 词已经被别的窗口领完，不用开了
+        aliveWorkers -= 1;
+        currentAccount.busy = false;
+        return;
+      }
       let context = null;
       let page = null;
       let inflightTask = null;
@@ -688,6 +693,7 @@ class GptAutomationManager {
 
           const task = this.pendingTasks[i];
           inflightTask = task;
+          drawing += 1;
 
           const targetFile = this.pickTargetFile(task);
           onTaskUpdate(task.id, 'running', currentAccount.name);
@@ -800,12 +806,14 @@ class GptAutomationManager {
             }
           }
           inflightTask = null;
+          drawing -= 1;
         }
       } catch (fatalErr) {
         this.log('error', `[${this.siteTag}通道${workerIdx + 1}] 意外中断: ${fatalErr && fatalErr.message}（其他窗口不受影响）`);
         if (inflightTask && !stopped()) onTaskUpdate(inflightTask.id, 'failed', `窗口异常中断: ${fatalErr && fatalErr.message}`);
       } finally {
         aliveWorkers -= 1;
+        if (inflightTask) drawing -= 1;
         if (currentAccount) currentAccount.busy = false;
         if (context) {
           this.activeContexts.delete(context);
@@ -816,7 +824,26 @@ class GptAutomationManager {
       }
     };
 
-    this.currentRunPromise = Promise.allSettled(Array.from({ length: workerCount }, (_, i) => runWorker(i)));
+    // 有几个词就开几个窗口，最多开到设置的数量；中途加词时再调一次，不够就补开
+    const running = new Set();
+    let workerSeq = 0;
+    this.openWorkers = () => {
+      if (stopped()) return;
+      const need = Math.min(maxWorkers, drawing + this.pendingTasks.length - this.taskIndex);
+      let opened = 0;
+      while (aliveWorkers < need) {
+        const acc = pickFreeAccount();
+        if (!acc) break;
+        aliveWorkers += 1;
+        const job = runWorker(workerSeq, acc, opened * 1500).catch(() => {}).finally(() => running.delete(job));
+        running.add(job);
+        workerSeq += 1;
+        opened += 1;
+      }
+      if (opened) this.log('info', `启动 ${opened} 个 ${this.siteName} 窗口出图（还有 ${this.pendingTasks.length - this.taskIndex} 条没开始，最多同时开 ${maxWorkers} 个）`);
+    };
+    this.openWorkers();
+    this.currentRunPromise = (async () => { while (running.size) await Promise.all(running); })();
     try {
       await this.currentRunPromise;
       // 所有窗口都因为没号退出时，剩下没跑的词统一标失败（可等号恢复后点「重跑未成功」）
@@ -831,6 +858,7 @@ class GptAutomationManager {
       if (this.runId === runId) {
         this.activeContexts.clear();
         this.isRunning = false;
+        this.openWorkers = null;
         this.onStateChange({ type: `${this.engine}-batch-finished`, stopReason });
       }
     }
@@ -898,6 +926,7 @@ class GptAutomationManager {
 }
 
 module.exports = {
+  plainError,
   GptAutomationManager,
   reserveUniqueFile,
   sleep

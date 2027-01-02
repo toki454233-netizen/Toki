@@ -51,7 +51,7 @@ function snapshots(file) {
 }
 
 function countAccounts(cfg) {
-  return ['accounts', 'gptAccounts', 'geminiAccounts'].reduce((n, k) => n + (Array.isArray(cfg[k]) ? cfg[k].length : 0), 0);
+  return ['accounts', 'gptAccounts', 'geminiAccounts', 'arenaAccounts'].reduce((n, k) => n + (Array.isArray(cfg[k]) ? cfg[k].length : 0), 0);
 }
 
 // 返回配置；从没有过配置（全新安装）返回 null；有文件但全都读不出来就抛错

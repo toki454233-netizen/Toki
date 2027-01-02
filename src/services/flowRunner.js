@@ -2,6 +2,14 @@ const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
 const { noAccountText } = require('./limitText');
+const { plainError } = require('./gptRunner');
+const { BUTTON, TEXT, flowPageUrl } = require('./flowText');
+
+// 浏览器自带的报错又长又是英文，换成一句中文；Toki 自己写的原因照原样
+const errText = (e) => {
+  const text = String((e && e.message) || e);
+  return /Call log:|Timeout \d+ms|has been closed|net::ERR_/.test(text) ? plainError(e) : text;
+};
 
 const FLOW_URL = 'https://labs.google/fx/tools/flow';
 
@@ -572,12 +580,8 @@ class FlowAutomationManager {
    * 检查输入框中当前挂载的素材芯片数量（精确匹配 '素材'/'Ingredient' 或提示词容器内的缩略图/移除按钮）
    */
   async countRefChips(page) {
-    const cnCount = await page.getByRole('button', { name: '素材', exact: true }).count().catch(() => 0);
-    if (cnCount > 0) return cnCount;
-    const enCount = await page.getByRole('button', { name: 'Ingredient', exact: true }).count().catch(() => 0);
-    if (enCount > 0) return enCount;
-    const koCount = await page.getByRole('button', { name: '소재', exact: true }).count().catch(() => 0);
-    if (koCount > 0) return koCount;
+    const named = await page.getByRole('button', { name: TEXT.refChip }).count().catch(() => 0);
+    if (named > 0) return named;
 
     // 兼容新版 Flow：在提示词输入框周围寻找已挂载的参考图缩略图（img）或删除芯片按钮
     const chipCount = await page.evaluate(() => {
@@ -595,26 +599,59 @@ class FlowAutomationManager {
     return chipCount;
   }
 
+  /** Flow 给新号弹的「新手引导」会盖住整页，什么都点不到。之后每次要点东西时，只要它在就先关掉 */
+  async watchWalkthrough(page) {
+    const tour = page.locator('.walkthrough-click-shield, .walkthrough-actions').locator('visible=true').first();
+    await page.addLocatorHandler(tour, async () => {
+      this.log('info', 'Flow 弹出了新手引导，正在自动关掉');
+      const buttons = page.locator('.walkthrough-actions button').locator('visible=true');
+      const skip = buttons.filter({ hasText: TEXT.skipTour }).first();
+      const next = buttons.filter({ hasText: TEXT.nextTour }).first();
+      for (let i = 0; i < 10 && (await tour.isVisible().catch(() => false)); i++) {
+        const btn = (await skip.isVisible().catch(() => false)) ? skip : next;
+        if (!(await btn.isVisible().catch(() => false))) break;
+        await btn.click({ timeout: 2000 }).catch(() => {});
+        await sleep(400);
+      }
+      // 按钮认不出来或点不掉：直接藏起来，不挡着就行
+      await page.evaluate(() => {
+        for (const el of document.querySelectorAll('.walkthrough-click-shield, .walkthrough-actions')) {
+          (el.closest('.cdk-overlay-pane') || el).style.setProperty('display', 'none', 'important');
+        }
+      }).catch(() => {});
+    }, { noWaitAfter: true });
+  }
+
   /**
    * 如果当前停留在 Flow 首页，自动点击「项目 -> 新建项目」进入工作台
    */
   async ensureInProjectWorkspace(page) {
     if (page.url().includes('/project/')) return;
+    const at = (re) => re.test(page.url().split(/[?#]/)[0]);
+    const NOT_LOGGED_IN = '账号未登录或登录已失效，请到账号池点「登录」重新登录';
     this.log('info', '当前处于 Flow 首页，正在自动进入项目工作台...');
 
-    const projectsTab = page.getByRole('tab', { name: /项目|Projects|프로젝트/i }).first()
-      .or(page.getByRole('button', { name: /项目|Projects|프로젝트/i }).first());
-    const newProjBtn = page.getByRole('button', { name: /新建项目|New project|새 프로젝트/i }).first();
+    const projectsTab = page.locator(BUTTON.projectsTab).or(page.getByRole('tab', { name: TEXT.projects })).first();
+    const newProjBtn = page.locator(BUTTON.newProject).or(page.getByRole('button', { name: TEXT.newProject })).locator('visible=true').first();
 
     // 等首页按钮加载出来（最多等 12 秒），避免页面还在加载时误判停留在首页
     for (let i = 0; i < 24; i++) {
       if (page.url().includes('/project/')) return;
+      if (at(/accounts\.google\.com|\/about\/?$/)) break;
       if (await newProjBtn.isVisible().catch(() => false)) break;
       if (await projectsTab.isVisible().catch(() => false)) break;
-      const signInNow = await page.getByRole('button', { name: /Sign in|登录|Get started|로그인|시작하기/i }).first().isVisible().catch(() => false);
+      const signInNow = await page.getByRole('button', { name: TEXT.signIn }).first().isVisible().catch(() => false);
       if (signInNow) break;
       await sleep(500);
     }
+
+    // 停在介绍页：点「使用 Google Flow 创建」，登录过的会进首页，没登录的会跳到谷歌登录页
+    if (at(/\/about\/?$/)) {
+      await page.getByRole('button', { name: /Google Flow/i }).locator('visible=true').first().click({ timeout: 8000 }).catch(() => {});
+      await page.waitForURL((u) => !/\/about\/?$/.test(u.pathname), { timeout: 15000, waitUntil: 'domcontentloaded' }).catch(() => {});
+      if (!at(/accounts\.google\.com|\/about\/?$|\/project\//)) await projectsTab.or(newProjBtn).first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => {});
+    }
+    if (at(/accounts\.google\.com/)) throw new Error(NOT_LOGGED_IN);
 
     if (await projectsTab.isVisible().catch(() => false)) {
       await projectsTab.click();
@@ -630,19 +667,27 @@ class FlowAutomationManager {
     }
 
     if (!page.url().includes('/project/')) {
-      const signInVisible = await page.getByRole('button', { name: /Sign in|登录|Get started|로그인|시작하기/i }).first().isVisible().catch(() => false);
+      const signInVisible = await page.getByRole('button', { name: TEXT.signIn }).first().isVisible().catch(() => false);
       if (signInVisible) {
-        throw new Error('账号未登录或 Cookie 已失效，请先在账号池更新 Cookie 或弹窗登录');
+        throw new Error(NOT_LOGGED_IN);
       }
-      throw new Error('未能进入 Flow 项目工作台（当前停留在首页）');
+      throw new Error('进不去 Flow 出图页面，找不到「新建项目」。请到账号池点「登录」看看：有弹窗就关掉，网页语言要用中文、英文、韩文或意大利文');
     }
+  }
+
+  /** 提示词框右边的「开始生成」按钮 */
+  async submitButton(page) {
+    const byClass = page.locator(BUTTON.submit).locator('visible=true').first();
+    if (await byClass.isVisible().catch(() => false)) return byClass;
+    const byName = page.getByRole('button', { name: TEXT.submit }).first();
+    return (await byName.isVisible().catch(() => false)) ? byName : page.locator('button:has-text("arrow_forward")').last();
   }
 
   /**
    * 关闭可能弹出的 Flow 点数奖励弹窗（永远点“不用了”）
    */
   async dismissRewardPopup(page) {
-    const noThanks = page.getByRole('button', { name: /不用了|No thanks|아니요|괜찮습니다/i }).first();
+    const noThanks = page.getByRole('button', { name: TEXT.noThanks }).first();
     if (await noThanks.isVisible().catch(() => false)) {
       await noThanks.click().catch(() => {});
       await sleep(500);
@@ -703,9 +748,14 @@ class FlowAutomationManager {
     let reason = '';
 
     try {
-      const paramTrigger = page.getByRole('button', { name: /设置触发器|Settings|설정 트리거/i }).first()
-        .or(page.getByRole('button', { name: /Nano Banana|Imagen|Veo/i }).last());
-      if (!(await paramTrigger.isVisible().catch(() => false))) await this.leaveAgentMode(page);
+      const byName = page.locator(BUTTON.settings).or(page.getByRole('button', { name: TEXT.settings })).locator('visible=true').first();
+      const byModel = page.getByRole('button', { name: /Nano Banana|Imagen|Veo/i }).last();
+      const findTrigger = async () => ((await byName.isVisible().catch(() => false)) ? byName : byModel);
+      let paramTrigger = await findTrigger();
+      if (!(await paramTrigger.isVisible().catch(() => false))) {
+        await this.leaveAgentMode(page);
+        paramTrigger = await findTrigger();
+      }
       if (!(await paramTrigger.isVisible().catch(() => false))) {
         return { modelOk: false, seen: '', reason: '找不到参数设置按钮' };
       }
@@ -725,7 +775,7 @@ class FlowAutomationManager {
       const settingsPane = page.locator('.cdk-overlay-pane').last();
 
       // 1. 确保选「图片」模式
-      const imgTab = settingsPane.locator('[role="radio"]:has-text("图片"), [role="radio"]:has-text("Image"), [role="radio"]:has-text("이미지"), button:has-text("图片"), button:has-text("Image"), button:has-text("이미지")').first();
+      const imgTab = settingsPane.locator('[role="radio"], button').filter({ hasText: TEXT.image }).first();
       if (await imgTab.isVisible().catch(() => false)) {
         await imgTab.click();
         await sleep(300);
@@ -805,7 +855,7 @@ class FlowAutomationManager {
       }
       if (modelOk && seenRatio === ratio) this.log('info', `已确认 Flow 参数：图片 / ${ratio} / ${targetModel} / ${countTag}`);
     } catch (e) {
-      reason = `检查参数异常: ${e.message}`;
+      reason = `检查参数异常: ${errText(e)}`;
     }
     return { modelOk, ratioOk: seenRatio === ratio, seen, seenRatio, reason };
   }
@@ -837,8 +887,8 @@ class FlowAutomationManager {
     const refFileName = path.basename(refImagePath);
     const refBaseName = path.parse(refFileName).name;
 
-    // 点击 '+' 添加素材按钮（精确匹配中文 / 英文 / 韩文提示框加素材按钮）
-    const addBtn = page.getByRole('button', { name: /在提示框中添加素材|Add ingredient|프롬프트 상자에 소재 추가/i }).first();
+    // 点击 '+' 添加素材按钮
+    const addBtn = page.locator(BUTTON.addRef).or(page.getByRole('button', { name: TEXT.addRef })).locator('visible=true').first();
     await addBtn.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
     if (!(await addBtn.isVisible().catch(() => false))) {
       throw new Error('未找到添加底图按钮 (+)，请确认页面处于 Flow 项目工作台');
@@ -850,7 +900,7 @@ class FlowAutomationManager {
     const overlay = page.locator('.cdk-overlay-container').last();
 
     // 切到“上传的内容”标签
-    const uploadedTab = overlay.locator('button:has-text("上传的内容"), button:has-text("Uploaded"), button:has-text("업로드"), [role="tab"]:has-text("上传的内容"), [role="tab"]:has-text("Uploaded"), [role="tab"]:has-text("업로드")').first();
+    const uploadedTab = overlay.locator('button, [role="tab"]').filter({ hasText: TEXT.uploads, hasNotText: TEXT.uploadMedia }).first();
     if (await uploadedTab.isVisible().catch(() => false)) {
       await uploadedTab.click({ timeout: 5000 }).catch(() => {});
       await sleep(800);
@@ -863,7 +913,8 @@ class FlowAutomationManager {
       await sleep(800);
     } else {
       // 未找到则点击“上传媒体”按钮上传本地底图文件
-      const uploadBtn = overlay.locator('button:has-text("上传媒体"), button:has-text("Upload"), button:has-text("미디어 업로드")').first();
+      let uploadBtn = overlay.locator('button').filter({ hasText: TEXT.uploadMedia }).first();
+      if (!(await uploadBtn.isVisible().catch(() => false))) uploadBtn = overlay.locator('button:has-text("upload")').filter({ hasNotText: TEXT.uploads }).first();
       if (await uploadBtn.isVisible().catch(() => false)) {
         const [chooser] = await Promise.all([
           page.waitForEvent('filechooser', { timeout: 10000 }),
@@ -883,7 +934,7 @@ class FlowAutomationManager {
     }
 
     // 等待「添加到提示」按钮变为可用，或底图芯片已自动挂载到提示框
-    const addPromptBtn = overlay.locator('button:has-text("添加到提示"), button:has-text("Add to prompt"), button:has-text("프롬프트에 추가")').first();
+    const addPromptBtn = overlay.locator('button').filter({ hasText: TEXT.addToPrompt }).first();
     let clickedAddPrompt = false;
     const waitEnableStart = Date.now();
     while (Date.now() - waitEnableStart < 25000) {
@@ -901,7 +952,7 @@ class FlowAutomationManager {
           break;
         }
       }
-      const uploadErrVisible = await overlay.getByText(/无法上传|Failed to upload|Unable to upload|업로드할 수 없/i).first().isVisible().catch(() => false);
+      const uploadErrVisible = await overlay.getByText(TEXT.uploadRefused).first().isVisible().catch(() => false);
       if (uploadErrVisible) {
         throw new Error(`Flow 拒绝上传底图「${refFileName}」（可能触发平台限制或图片异常）`);
       }
@@ -925,18 +976,18 @@ class FlowAutomationManager {
    * 统计当前项目网格中已生成的成品图片卡片数量（排除正在生成中的占位卡片）
    */
   async countCompletedTiles(page) {
-    return await page.evaluate(() => {
+    return await page.evaluate((generating) => {
       const tiles = Array.from(document.querySelectorAll('flow-grid-tile-container'));
       let ready = 0;
       for (const t of tiles) {
         const txt = (t.innerText || '').trim();
         // 正在生成中的卡片通常带有百分比或“正在生成”提示
-        if (txt.includes('%') || txt.includes('正在生成') || txt.includes('Generating') || txt.includes('생성 중')) continue;
+        if (txt.includes('%') || generating.test(txt)) continue;
         const img = t.querySelector('img');
         if (img && img.src) ready += 1;
       }
       return ready;
-    }).catch(() => 0);
+    }, TEXT.generating).catch(() => 0);
   }
 
   /**
@@ -944,13 +995,13 @@ class FlowAutomationManager {
    * aria 是卡片上的提示词文字，mediaId 是成图的唯一编号
    */
   async snapshotTiles(page) {
-    return await page.evaluate(() => {
+    return await page.evaluate((text) => {
       return Array.from(document.querySelectorAll('flow-grid-tile-container')).map((t) => {
         const img = t.querySelector('img[data-media-id]');
         const pending = !!t.querySelector('flow-pending-tile');
         const txt = (t.innerText || '').trim();
-        const unusual = /异常活动|unusual activity|비정상적인 활동/i.test(txt);
-        const failed = !pending && !img && (unusual || /失败|Failed|실패|无法生成|couldn't generate/i.test(txt));
+        const unusual = text.unusual.test(txt);
+        const failed = !pending && !img && (unusual || text.failed.test(txt));
         return {
           aria: t.getAttribute('aria-label') || '',
           mediaId: img ? img.getAttribute('data-media-id') || '' : '',
@@ -961,7 +1012,7 @@ class FlowAutomationManager {
           why: failed ? txt.replace(/\s+/g, ' ').slice(0, 100) : ''
         };
       });
-    }).catch(() => []);
+    }, { unusual: TEXT.unusual, failed: TEXT.failed }).catch(() => []);
   }
 
   async snapshotTileIds(page) {
@@ -1094,7 +1145,7 @@ class FlowAutomationManager {
 
   /** 关掉预览页右上角可能挡住下载按钮的「正在下载」提示条 */
   async dismissPreviewToast(page) {
-    const closeToast = page.locator('button:has-text("关闭"), button:has-text("Close"), button:has-text("닫기")').locator('visible=true').first();
+    const closeToast = page.locator('button').filter({ hasText: TEXT.close }).locator('visible=true').first();
     if (await closeToast.isVisible().catch(() => false)) {
       await closeToast.click({ force: true }).catch(() => {});
       await sleep(200);
@@ -1103,7 +1154,7 @@ class FlowAutomationManager {
 
   /** 在当前大图预览页点击「下载 → 2K / 1K」 */
   async clickPreviewDownloadOption(page, label) {
-    const btnSel = 'button:has-text("下载"), button:has-text("download"), button:has-text("다운로드"), button[aria-label*="下载"], button[aria-label*="Download"], button[aria-label*="다운로드"]';
+    const btnSel = BUTTON.download;
     const menuItem = page.locator(`[role="menuitem"]:has-text("${label}"), button:has-text("${label}")`).locator('visible=true').first();
     const btn = page.locator(btnSel).locator('visible=true').first();
     await btn.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
@@ -1448,7 +1499,7 @@ class FlowAutomationManager {
   }
 
   async menuDownload(page, tile, label, targetFile, timeoutMs) {
-    const btnSel = 'button:has-text("下载"), button:has-text("download"), button:has-text("다운로드"), button[aria-label*="下载"], button[aria-label*="Download"], button[aria-label*="다운로드"]';
+    const btnSel = BUTTON.download;
     const gridUrl = page.url();
     await tile.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
     let dlBtn = tile.locator(btnSel).first();
@@ -1579,7 +1630,7 @@ class FlowAutomationManager {
     await sleep(300);
 
     // 1. 先尝试卡片上的悬停下载按钮
-    let dlBtn = tile.locator('button:has-text("下载"), button:has-text("download"), button:has-text("다운로드"), button[aria-label*="下载"], button[aria-label*="Download"], button[aria-label*="다운로드"]').first();
+    let dlBtn = tile.locator(BUTTON.download).first();
     let openedPreview = false;
 
     if (!(await dlBtn.isVisible().catch(() => false))) {
@@ -1587,7 +1638,7 @@ class FlowAutomationManager {
       await tile.click({ force: true }).catch(() => {});
       await sleep(600);
       openedPreview = true;
-      dlBtn = page.locator('button:has-text("下载"), button:has-text("download"), button:has-text("다운로드"), button[aria-label*="下载"], button[aria-label*="Download"], button[aria-label*="다운로드"]').locator('visible=true').first();
+      dlBtn = page.locator(BUTTON.download).locator('visible=true').first();
     }
 
     if (!(await dlBtn.isVisible().catch(() => false))) {
@@ -1883,8 +1934,9 @@ class FlowAutomationManager {
         this.activeContexts.add(context);
         await this.applyCookiesIfNeeded(context, acc);
         page = context.pages()[0] || (await context.newPage());
+        await this.watchWalkthrough(page).catch((e) => this.log('warn', `没法自动关新手引导：${errText(e)}`)); // 只是帮忙，出错不影响出图
         await this.keepMinimized(page);
-        await page.goto(flowUrl || FLOW_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+        await page.goto(flowPageUrl(flowUrl || FLOW_URL), { waitUntil: 'domcontentloaded', timeout: 60000 });
         await this.keepMinimized(page);
         await sleep(3000);
         await this.dismissRewardPopup(page);
@@ -1904,7 +1956,7 @@ class FlowAutomationManager {
             return true;
           } catch (openErr) {
             if (String(openErr.message).startsWith('MODEL_MISMATCH')) throw openErr;
-            this.log('error', `[通道${workerIdx + 1}] 账号 [${next.name}] 启动失败: ${openErr.message}，继续尝试下一个可用账号...`);
+            this.log('error', `[通道${workerIdx + 1}] 账号 [${next.name}] 启动失败: ${errText(openErr)}，继续尝试下一个可用账号...`);
             dropAccount(next, openErr);
             next = pickFreeAccount([next.id]);
           }
@@ -1936,7 +1988,7 @@ class FlowAutomationManager {
           await this.keepMinimized(page);
         } catch (reloadErr) {
           if (String(reloadErr.message).startsWith('MODEL_MISMATCH')) throw reloadErr;
-          this.log('warn', `[通道${workerIdx + 1}] 刷新恢复工作区失败: ${reloadErr.message}`);
+          this.log('warn', `[通道${workerIdx + 1}] 刷新恢复工作区失败: ${errText(reloadErr)}`);
           return reloadErr;
         }
         return null;
@@ -1952,7 +2004,7 @@ class FlowAutomationManager {
               this.log('error', `[通道${workerIdx + 1}] ${openErr.message.replace('MODEL_MISMATCH: ', '')}（账号本身没问题，不做冷却）`);
               return;
             }
-            this.log('error', `[通道${workerIdx + 1}] 账号 [${currentAccount.name}] 启动失败: ${openErr.message}，自动切换下一个可用账号...`);
+            this.log('error', `[通道${workerIdx + 1}] 账号 [${currentAccount.name}] 启动失败: ${errText(openErr)}，自动切换下一个可用账号...`);
             dropAccount(currentAccount, openErr);
             currentAccount = pickFreeAccount([currentAccount.id]);
           }
@@ -2012,14 +2064,14 @@ class FlowAutomationManager {
 
                 if (k === 0) await this.dismissRewardPopup(page);
                 if (page.url().includes('/project/')) {
-                  const quotaHit = await page.getByText(/您已达到用量限额|已达到.*用量限额|You(?:'ve| have) reached your (?:daily |monthly )?usage limit|out of credits|사용량 한도|한도에 도달|크레딧이 부족/i).first().isVisible().catch(() => false);
+                  const quotaHit = await page.getByText(TEXT.limit).first().isVisible().catch(() => false);
                   if (quotaHit) throw new Error('QUOTA_LIMIT');
                 }
 
                 const refSig = task.noRef ? '__noref__' : (task.refImagePaths || []).join('|');
                 if (lastRefSignature !== null && lastRefSignature !== refSig) {
                   this.log('info', `[${currentAccount.name}] 切换到不同底图组，新建 Flow 项目以切换底图...`);
-                  await page.goto(flowUrl || FLOW_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+                  await page.goto(flowPageUrl(flowUrl || FLOW_URL), { waitUntil: 'domcontentloaded', timeout: 60000 });
                   await sleep(2500);
                   await this.dismissRewardPopup(page);
                   await this.ensureInProjectWorkspace(page);
@@ -2042,8 +2094,7 @@ class FlowAutomationManager {
                 await editor.fill(task.prompt);
                 await sleep(400);
 
-                const submitBtn = page.getByRole('button', { name: /开始生成|Create|Generate|생성 시작/i }).first()
-                  .or(page.locator('button:has-text("arrow_forward")').last());
+                const submitBtn = await this.submitButton(page);
                 await submitBtn.click();
                 onTaskUpdate(task.id, 'running', currentAccount.name);
                 submitted.push(task);
@@ -2068,7 +2119,7 @@ class FlowAutomationManager {
                 await sleep(1500);
 
                 if (page.url().includes('/project/')) {
-                  const limitNow = await page.getByText(/您已达到用量限额|已达到.*用量限额|You(?:'ve| have) reached your (?:daily |monthly )?usage limit|out of credits|사용량 한도|한도에 도달|크레딧이 부족/i).first().isVisible().catch(() => false);
+                  const limitNow = await page.getByText(TEXT.limit).first().isVisible().catch(() => false);
                   if (limitNow) throw new Error('QUOTA_LIMIT');
                 }
 
@@ -2231,16 +2282,16 @@ class FlowAutomationManager {
 
               chunkRetries += 1;
               lastFailCode = err.message.includes('TIMEOUT') ? 'DOWNLOAD_TIMEOUT' : 'EXEC_ERROR';
-              lastFailText = err.message;
-              this.log('warn', `[${currentAccount.name}] 本批异常 (${chunkRetries}/3): ${err.message}`);
+              lastFailText = errText(err);
+              this.log('warn', `[${currentAccount.name}] 本批异常 (${chunkRetries}/3): ${lastFailText}`);
               const lostPage = page.isClosed() || !page.url().includes('/project/'); // 掉登录会被踢出项目页
               if ((lostPage || chunkRetries >= 2) && chunkRetries < 3 && !stopped()) {
                 this.log('info', `[${currentAccount.name}] 正在刷新页面恢复工作区后重试...`);
                 const badErr = await reloadWorkspace(2500);
                 // 刷新也回不去 = 这个号出问题了（掉登录、窗口没了），换号继续
                 if (badErr && !stopped() && (aliveWorkers > 1 || accountPool.some((a) => !a.busy && !a.cooled))) {
-                  this.log('warn', `[${currentAccount.name}] 这个号用不了（${badErr.message}），跳过它换下一个号`);
-                  lastFailText = badErr.message;
+                  lastFailText = errText(badErr);
+                  this.log('warn', `[${currentAccount.name}] 这个号用不了（${lastFailText}），跳过它换下一个号`);
                   dropAccount(currentAccount, badErr);
                   if (await switchAccount(currentAccount.id)) {
                     todo.forEach((t) => { delete t.__media; });
@@ -2277,7 +2328,7 @@ class FlowAutomationManager {
         }
       } catch (fatalErr) {
         // 本通道意外中断：只结束本通道，把手上这批标成失败（可点重跑），其他通道照常继续
-        const fatalMsg = String((fatalErr && fatalErr.message) || '').replace('MODEL_MISMATCH: ', '');
+        const fatalMsg = errText(fatalErr).replace('MODEL_MISMATCH: ', '');
         this.log('error', `[通道${workerIdx + 1}] 意外中断: ${fatalMsg}（其他通道不受影响）`);
         if (inflightChunk && !stopped()) {
           inflightChunk.forEach((t) => onTaskUpdate(t.id, 'failed', `通道异常中断: ${fatalMsg}`));
@@ -2351,12 +2402,11 @@ class FlowAutomationManager {
         context = await this.launchPersistent(acc, true);
         await this.applyCookiesIfNeeded(context, acc);
         const page = context.pages()[0] || (await context.newPage());
-        await page.goto(flowUrl || FLOW_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.goto(flowPageUrl(flowUrl || FLOW_URL), { waitUntil: 'domcontentloaded', timeout: 45000 });
         await sleep(3500);
 
         if (page.url().includes('/about')) {
-          const createBtn = page.getByRole('link', { name: /使用 Google Flow 创建|Create with Google Flow|在 Google Flow 中试用|Try in Google Flow|Google Flow로 만들기|Google Flow에서/i }).first()
-            .or(page.getByRole('button', { name: /使用 Google Flow 创建|Create with Google Flow|在 Google Flow 中试用|Try in Google Flow|Google Flow로 만들기|Google Flow에서/i }).first());
+          const createBtn = page.getByRole('link', { name: TEXT.openFlow }).or(page.getByRole('button', { name: TEXT.openFlow })).locator('visible=true').first();
           if (await createBtn.isVisible().catch(() => false)) {
             await createBtn.click().catch(() => {});
             await sleep(3000);
@@ -2366,7 +2416,7 @@ class FlowAutomationManager {
         const url = page.url();
         const needSignIn = url.includes('accounts.google.com')
           || url.includes('/about')
-          || (await page.locator('button:has-text("登录"), a:has-text("登录"), button:has-text("Sign in"), a:has-text("Sign in"), button:has-text("로그인"), a:has-text("로그인")').first().isVisible().catch(() => false));
+          || (await page.locator('button, a').filter({ hasText: /登录|登入|Sign in|로그인|^\s*Accedi\s*$/i }).first().isVisible().catch(() => false));
 
         if (needSignIn) {
           this.log('warn', `[Flow检测] ${acc.name} -> ❌ 未登录 / Cookie 失效`);
@@ -2376,7 +2426,7 @@ class FlowAutomationManager {
           results.push({ id: acc.id, status: 'ok' });
         }
       } catch (e) {
-        this.log('warn', `[Flow检测] ${acc.name} 异常: ${e.message}`);
+        this.log('warn', `[Flow检测] ${acc.name} 异常: ${errText(e)}`);
         results.push({ id: acc.id, status: 'invalid' });
       } finally {
         if (context) await context.close().catch(() => {});

@@ -7,18 +7,32 @@ const { chromium } = require('playwright-core');
 const SITES = {
   flow: { label: 'Flow', keep: /(^|\.)(google\.[a-z.]+|labs\.google)$/, need: ['SID', '__Secure-1PSID'] },
   gemini: { label: 'Gemini', keep: /(^|\.)google\.[a-z.]+$/, need: ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID'] },
-  gpt: { label: 'GPT', keep: /(^|\.)(chatgpt|openai)\.com$/, need: ['__Secure-next-auth.session-token'] }
+  gpt: { label: 'GPT', keep: /(^|\.)(chatgpt|openai)\.com$/, need: ['__Secure-next-auth.session-token'] },
+  // 过人机验证留下的 Cookie（cf_ 开头）只对原来那个浏览器有效，不导出也不导入
+  arena: { label: 'Arena', keep: /(^|\.)(lm)?arena\.ai$/, drop: /^_*cf/, find: arenaLogin }
 };
+// Arena 没公开登录 Cookie 叫什么，按特征认：名字带 auth 或 session、内容够长，而且不是没登录时给的访客身份
+function arenaLogin(cookies) {
+  const list = cookies.filter((c) => c && /auth|session/i.test(c.name)).sort((a, b) => (a.name < b.name ? -1 : 1));
+  const text = list.map((c) => String(c.value || '')).join('');
+  if (text.length < 100) return '';
+  const plain = Buffer.from(text.replace(/^base64-/, ''), 'base64').toString('utf8');
+  if (/"is_anonymous"\s*:\s*true/.test(plain)) return '';
+  const user = plain.match(/"user"\s*:\s*\{\s*"id"\s*:\s*"([\w-]{8,})"/);
+  return user ? user[1] : text;
+}
+
 const FIELDS = ['name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite', 'partitionKey'];
 
 function pickCookies(engine, cookies) {
   return (Array.isArray(cookies) ? cookies : [])
-    .filter((c) => c && c.name && SITES[engine].keep.test(String(c.domain || '').replace(/^\./, '')))
+    .filter((c) => c && c.name && SITES[engine].keep.test(String(c.domain || '').replace(/^\./, '')) && !(SITES[engine].drop && SITES[engine].drop.test(c.name)))
     .map((c) => Object.fromEntries(FIELDS.filter((k) => c[k] !== undefined).map((k) => [k, c[k]])));
 }
 
 // ChatGPT 的登录 Cookie 太长时会拆成 .0、.1 两段
 function hasLogin(engine, cookies) {
+  if (SITES[engine].find) return Boolean(SITES[engine].find(pickCookies(engine, cookies)));
   const names = new Set(cookies.filter((c) => c.value).map((c) => c.name.replace(/\.\d+$/, '')));
   return SITES[engine].need.every((n) => names.has(n));
 }
@@ -26,24 +40,28 @@ function hasLogin(engine, cookies) {
 // 登录凭证的内容，用来认出同一个号重复导入
 function loginMark(engine, cookies) {
   if (!Array.isArray(cookies)) return '';
+  if (SITES[engine].find) return SITES[engine].find(pickCookies(engine, cookies));
   const main = SITES[engine].need[0];
   return cookies.filter((c) => c && c.value && (c.name === main || c.name.startsWith(`${main}.`))).map((c) => `${c.name}=${c.value}`).sort().join(';');
 }
 
-// 只在后台打开空白页读 Cookie，不访问任何网站，不弹窗口
-async function readProfileCookies(engine, userDataDir) {
-  if (!fs.existsSync(path.join(userDataDir, 'Default'))) return [];
+// 只在后台打开空白页读写 Cookie，不访问任何网站，不弹窗口
+async function openProfile(engine, userDataDir) {
   const quiet = ['--disable-background-networking', '--disable-sync', '--no-first-run', '--no-default-browser-check'];
   // 读取方式要和出图时的启动方式一致，否则 Mac 上解不开 Cookie
   const options = engine === 'gpt'
     ? { headless: true, args: quiet }
     : { headless: true, ignoreDefaultArgs: true, args: [`--user-data-dir=${userDataDir}`, '--remote-debugging-pipe', '--headless=new', ...quiet, 'about:blank'] };
-  let context;
   try {
-    context = await chromium.launchPersistentContext(userDataDir, { ...options, channel: 'chrome', timeout: 30000 });
+    return await chromium.launchPersistentContext(userDataDir, { ...options, channel: 'chrome', timeout: 30000 });
   } catch {
-    context = await chromium.launchPersistentContext(userDataDir, { ...options, channel: 'msedge', timeout: 30000 });
+    return await chromium.launchPersistentContext(userDataDir, { ...options, channel: 'msedge', timeout: 30000 });
   }
+}
+
+async function readProfileCookies(engine, userDataDir) {
+  if (!fs.existsSync(path.join(userDataDir, 'Default'))) return [];
+  const context = await openProfile(engine, userDataDir);
   try {
     return await context.cookies();
   } finally {
@@ -87,7 +105,7 @@ async function collectAccounts({ engine, accounts, manager, onProgress = () => {
 // 导入时认出 Toki 自己导出的账号编号，用来跳过已经在号池里的
 function readExportId(parts) {
   const id = (parts[4] || '').trim();
-  return /^(acc|gpt|gemini)_[\d_]+$/.test(id) ? id : '';
+  return /^(acc|gpt|gemini|arena)_[\d_]+$/.test(id) ? id : '';
 }
 
-module.exports = { collectAccounts, readExportId, hasLogin, loginMark };
+module.exports = { collectAccounts, readExportId, hasLogin, loginMark, openProfile, pickCookies };

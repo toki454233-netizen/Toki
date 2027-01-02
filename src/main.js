@@ -73,7 +73,7 @@ function publicAccounts(list) {
 
 // 给界面看的配置
 function publicConfig(cfg) {
-  const out = { ...cfg, accounts: publicAccounts(cfg.accounts), gptAccounts: publicAccounts(cfg.gptAccounts), geminiAccounts: publicAccounts(cfg.geminiAccounts) };
+  const out = { ...cfg, accounts: publicAccounts(cfg.accounts), gptAccounts: publicAccounts(cfg.gptAccounts), geminiAccounts: publicAccounts(cfg.geminiAccounts), arenaAccounts: publicAccounts(cfg.arenaAccounts) };
   if (cfg.theme && typeof cfg.theme === 'object') {
     out.theme = { ...cfg.theme, wallpaperUrl: resolveWallpaperUrl(cfg.theme.wallpaperFile) };
   }
@@ -117,6 +117,7 @@ const DEFAULT_CONFIG = {
   gptAccounts: [],
   geminiAccounts: [],
   geminiConcurrency: 2,
+  arenaAccounts: [], // 只有账号池，还不能出图
   flowEngine: 'flow', // 批量 Flow 页用哪个账号池出图：flow / gemini
   savedGptTasks: [],
   builtinGroups: [],
@@ -203,7 +204,7 @@ function readConfigFile() {
     return structuredClone(DEFAULT_CONFIG);
   }
   const cfg = { ...structuredClone(DEFAULT_CONFIG), ...raw };
-  const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || []), ...(cfg.geminiAccounts || [])].some(
+  const hadPlaintext = [...(cfg.accounts || []), ...(cfg.gptAccounts || []), ...(cfg.geminiAccounts || []), ...(cfg.arenaAccounts || [])].some(
     (a) => a && a.cookiesJson && !String(a.cookiesJson).startsWith('enc:')
   );
   // 解不开的（加密钥匙丢了、换了电脑）原样留着：当成空的话，下次存配置就把它永远抹掉了
@@ -211,6 +212,7 @@ function readConfigFile() {
   cfg.accounts = transformAccountCookies(cfg.accounts, decryptCookie);
   cfg.gptAccounts = transformAccountCookies(cfg.gptAccounts, decryptCookie);
   cfg.geminiAccounts = transformAccountCookies(cfg.geminiAccounts, decryptCookie);
+  cfg.arenaAccounts = transformAccountCookies(cfg.arenaAccounts, decryptCookie);
   if (hadPlaintext && safeStorage.isEncryptionAvailable()) {
     configStore.write(CONFIG_PATH, configForDisk(cfg));
   }
@@ -222,7 +224,8 @@ function configForDisk(config) {
     ...config,
     accounts: transformAccountCookies(config.accounts, encryptCached),
     gptAccounts: transformAccountCookies(config.gptAccounts, encryptCached),
-    geminiAccounts: transformAccountCookies(config.geminiAccounts, encryptCached)
+    geminiAccounts: transformAccountCookies(config.geminiAccounts, encryptCached),
+    arenaAccounts: transformAccountCookies(config.arenaAccounts, encryptCached)
   };
 }
 
@@ -267,6 +270,7 @@ let mainWindow = null;
 let flowManager = null;
 let gptManager = null;
 let geminiManager = null;
+let arenaManager = null;
 
 let profileDirsReady = '';
 function getActiveProfileDirs(cfgOverride) {
@@ -275,11 +279,12 @@ function getActiveProfileDirs(cfgOverride) {
   const flowDir = path.join(base, 'profiles');
   const gptDir = path.join(base, 'gpt_profiles');
   const geminiDir = path.join(base, 'gemini_profiles');
+  const arenaDir = path.join(base, 'arena_profiles');
   if (profileDirsReady !== base) {
-    for (const d of [flowDir, gptDir, geminiDir]) fs.mkdirSync(d, { recursive: true });
+    for (const d of [flowDir, gptDir, geminiDir, arenaDir]) fs.mkdirSync(d, { recursive: true });
     profileDirsReady = base;
   }
-  return { base, flowDir, gptDir, geminiDir };
+  return { base, flowDir, gptDir, geminiDir, arenaDir };
 }
 
 function getFlowManager() {
@@ -607,6 +612,31 @@ function getGptManager() {
   return gptManager;
 }
 
+// 登录窗口自己认出了有没有登录上：记进账号里，再告诉界面
+function onPoolState(engine) {
+  const { key } = POOLS[engine];
+  return (ev) => {
+    if (ev.type === `${engine}-login-state`) {
+      const latest = loadConfig();
+      latest[key] = latest[key].map((a) => (a.id === ev.accountId ? { ...a, loggedIn: ev.ok, invalid: !ev.ok } : a));
+      saveConfig(latest);
+      sendToUI(`${engine}:accounts-updated`, latest[key]);
+    }
+    sendToUI('flow:state', ev);
+  };
+}
+
+function getArenaManager() {
+  const { arenaDir } = getActiveProfileDirs();
+  if (!arenaManager) {
+    const { ArenaAccountManager } = require('./services/arenaAccounts');
+    arenaManager = new ArenaAccountManager({ profilesDir: arenaDir, onLog: (entry) => sendToUI('flow:log', entry), onStateChange: onPoolState('arena') });
+  } else {
+    arenaManager.profilesDir = arenaDir;
+  }
+  return arenaManager;
+}
+
 function getGeminiManager() {
   const { geminiDir } = getActiveProfileDirs();
   if (!geminiManager) {
@@ -614,15 +644,7 @@ function getGeminiManager() {
     geminiManager = new GeminiAutomationManager({
       profilesDir: geminiDir,
       onLog: (entry) => sendToUI('flow:log', entry),
-      onStateChange: (ev) => {
-        if (ev.type === 'gemini-login-state') {
-          const latest = loadConfig();
-          latest.geminiAccounts = latest.geminiAccounts.map((a) => (a.id === ev.accountId ? { ...a, loggedIn: ev.ok, invalid: !ev.ok } : a));
-          saveConfig(latest);
-          sendToUI('gemini:accounts-updated', latest.geminiAccounts);
-        }
-        sendToUI('flow:state', ev);
-      }
+      onStateChange: onPoolState('gemini')
     });
   } else {
     geminiManager.profilesDir = geminiDir;
@@ -882,7 +904,7 @@ ipcMain.handle('config:save', async (_, partial) => {
   const current = loadConfig();
   const cleanPartial = { ...partial };
   // 缓存目录只能走 cache:change-dir，保证登录状态一起搬；账号只能走账号自己的接口，免得名单被整个盖掉
-  for (const k of ['cacheDir', 'accounts', 'gptAccounts', 'geminiAccounts']) delete cleanPartial[k];
+  for (const k of ['cacheDir', 'accounts', 'gptAccounts', 'geminiAccounts', 'arenaAccounts']) delete cleanPartial[k];
   if (cleanPartial.theme && typeof cleanPartial.theme === 'object') {
     const cleanTheme = { ...cleanPartial.theme };
     delete cleanTheme.wallpaperUrl;
@@ -972,8 +994,8 @@ async function calcAll(dirs) {
 }
 
 ipcMain.handle('cache:get-stats', async () => {
-  const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
-  const bytes = await calcAll([flowDir, gptDir, geminiDir, COLOR_UNDO_DIR]);
+  const { flowDir, gptDir, geminiDir, arenaDir } = getActiveProfileDirs();
+  const bytes = await calcAll([flowDir, gptDir, geminiDir, arenaDir, COLOR_UNDO_DIR]);
   return { bytes, flowDir, gptDir, geminiDir };
 });
 
@@ -991,7 +1013,7 @@ function assertCacheNotMoving() {
 async function exportAccounts(engine, key, getManager) {
   assertCacheNotMoving();
   const accounts = loadConfig()[key];
-  const label = { flow: 'Flow', gpt: 'GPT', gemini: 'Gemini' }[engine];
+  const label = { flow: 'Flow', gpt: 'GPT', gemini: 'Gemini', arena: 'Arena' }[engine];
   if (!accounts.length) throw new Error(`还没有 ${label} 账号，没有可导出的`);
   const manager = getManager();
   const assertIdle = () => {
@@ -1033,7 +1055,8 @@ function alreadyInPool(list, exportId) {
 const POOLS = {
   flow: { key: 'accounts', prefix: 'acc', autoName: 'Flow' },
   gpt: { key: 'gptAccounts', prefix: 'gpt', autoName: '免费' },
-  gemini: { key: 'geminiAccounts', prefix: 'gemini', autoName: 'Gemini' }
+  gemini: { key: 'geminiAccounts', prefix: 'gemini', autoName: 'Gemini' },
+  arena: { key: 'arenaAccounts', prefix: 'arena', autoName: 'Arena' }
 };
 
 function newAccount(pool, i, extra) {
@@ -1110,6 +1133,7 @@ async function importLogins(engine, texts) {
 
 ipcMain.handle('pool:bulk-import', async (_, { engine, mode, text, fromFile } = {}) => {
   if (!Object.hasOwn(POOLS, engine) || !['login', 'cookie'].includes(mode)) throw new Error('不认识的导入方式');
+  if (engine === 'arena' && mode === 'login') throw new Error('Arena 要在登录窗口里自己登录，不能用密码导入');
   assertCacheNotMoving();
   let texts = [{ text: String(text || ''), name: '' }];
   if (fromFile) {
@@ -1149,14 +1173,14 @@ ipcMain.handle('cache:change-dir', async (_, dir) => {
     ]
   });
   if (path.relative(from, to) === '') return { config: publicConfig(cfg), dir: to, moved: 0, bytes: 0, leftover: 0, same: true };
-  const busy = [flowManager, gptManager, geminiManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
+  const busy = [flowManager, gptManager, geminiManager, arenaManager].some((g) => g && (g.isRunning || g.activeContexts.size > 0 || g.loginContexts.size > 0));
   if (busy || poolChecking > 0) throw new Error('正在生图、检测账号，或者登录窗口还开着。请先停下并关掉窗口，再换位置');
   cacheMoving = true;
   try {
     const res = await cacheMove.moveProfiles({
       from,
       to,
-      ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id), gemini_profiles: cfg.geminiAccounts.map((a) => a.id) },
+      ids: { profiles: cfg.accounts.map((a) => a.id), gpt_profiles: cfg.gptAccounts.map((a) => a.id), gemini_profiles: cfg.geminiAccounts.map((a) => a.id), arena_profiles: cfg.arenaAccounts.map((a) => a.id) },
       commit: () => saveConfig({ ...loadConfig(), cacheDir: path.relative(DATA_DIR, to) === '' ? '' : to })
     });
     return { ...res, config: publicConfig(loadConfig()), dir: to };
@@ -1169,21 +1193,21 @@ ipcMain.handle('cache:clean', async () => {
   assertCacheNotMoving();
   cacheCleaning = true;
   try {
-    const { flowDir, gptDir, geminiDir } = getActiveProfileDirs();
+    const { flowDir, gptDir, geminiDir, arenaDir } = getActiveProfileDirs();
     const remove = async (target) => {
       const bytes = await calcDirBytes(target);
       await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
       return bytes;
     };
     let freedBytes = 0;
-    for (const root of [flowDir, gptDir, geminiDir]) {
+    for (const root of [flowDir, gptDir, geminiDir, arenaDir]) {
       for (const entry of await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [])) {
         if (!entry.isDirectory()) continue;
         for (const sub of cacheMove.JUNK_SUBDIRS) freedBytes += await remove(path.join(root, entry.name, sub));
       }
     }
     freedBytes += await remove(COLOR_UNDO_DIR);
-    return { freedBytes, remainBytes: await calcAll([flowDir, gptDir, geminiDir]) };
+    return { freedBytes, remainBytes: await calcAll([flowDir, gptDir, geminiDir, arenaDir]) };
   } finally {
     cacheCleaning = false;
   }
@@ -1230,7 +1254,7 @@ function realPath(p) {
 function forbiddenWriteCheck() {
   const macRoots = process.platform === 'darwin' ? ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private/etc'] : [];
   const { cacheDir } = loadConfig();
-  const profileRoots = cacheDir ? ['profiles', 'gpt_profiles', 'gemini_profiles'].map((k) => path.join(cacheDir, k)) : [];
+  const profileRoots = cacheDir ? ['profiles', 'gpt_profiles', 'gemini_profiles', 'arena_profiles'].map((k) => path.join(cacheDir, k)) : [];
   const key = (p) => path.resolve(p).toLowerCase() + path.sep;
   const roots = [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramData, ...macRoots, DATA_DIR, ...profileRoots, app.isPackaged ? APP_ROOT : '']
     .filter(Boolean)
@@ -1704,8 +1728,8 @@ function registerImagePool({ engine, label, key, dirKey, concurrencyKey, default
     const res = await getManager().openLoginWindow(acc);
     helpLogin(engine, getManager(), acc);
     const latest = loadConfig(); // 开窗口要好几秒，期间设置可能变了
-    // Gemini 会自己检查有没有登录上，不能一开窗口就算已登录
-    if (engine !== 'gemini') latest[key] = latest[key].map((a) => (a.id === accountId ? { ...a, loggedIn: true, invalid: false } : a));
+    // Gemini 和 Arena 会自己检查有没有登录上，不能一开窗口就算已登录
+    if (engine === 'gpt') latest[key] = latest[key].map((a) => (a.id === accountId ? { ...a, loggedIn: true, invalid: false } : a));
     saveConfig(latest);
     return { ...res, [key]: publicAccounts(latest[key]) };
   });
@@ -1783,6 +1807,7 @@ registerImagePool({ engine: 'gpt', label: 'ChatGPT', key: 'gptAccounts', dirKey:
   maybeUpscale(payload);
 } });
 registerImagePool({ engine: 'gemini', label: 'Gemini', key: 'geminiAccounts', dirKey: 'geminiDir', concurrencyKey: 'geminiConcurrency', defaultConcurrency: 2, getManager: getGeminiManager });
+registerImagePool({ engine: 'arena', label: 'Arena', key: 'arenaAccounts', dirKey: 'arenaDir', concurrencyKey: 'arenaConcurrency', defaultConcurrency: 1, getManager: getArenaManager });
 
 ipcMain.handle('mcp:cancel-tasks', async (_, { type, ids }) => {
   const mgr = type === 'gpt' ? getGptManager() : type === 'gemini' ? getGeminiManager() : getFlowManager();
